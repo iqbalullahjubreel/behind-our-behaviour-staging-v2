@@ -1,0 +1,595 @@
+diff --git a/api/index.ts b/api/index.ts
+new file mode 100644
+index 0000000..58b3add
+--- /dev/null
++++ b/api/index.ts
+@@ -0,0 +1,60 @@
++import type { IncomingMessage, ServerResponse } from 'node:http';
++import { createApp } from '../server.js';
++import type { AuthProvider } from '../src/server/auth.js';
++import { assertSafeEnvironmentConfig, type ServerConfig } from '../src/server/config.js';
++
++export interface CreateVercelAppOptions {
++  config?: ServerConfig;
++  authProvider?: AuthProvider;
++}
++
++/**
++ * Builds the Express application for Vercel Node.js Functions while enforcing
++ * staging-only environment guards and server-side authentication configuration.
++ */
++export function createVercelApp(options?: CreateVercelAppOptions) {
++  const config = options?.config ?? assertSafeEnvironmentConfig();
++  if (config.appEnv === 'production') {
++    throw new Error(
++      'Staging safety guard blocked Vercel startup: APP_ENV cannot be production in the staging deployment.',
++    );
++  }
++  return createApp({
++    config,
++    registerFallbacks: true,
++    authProvider: options?.authProvider,
++  });
++}
++
++let cachedApp: ReturnType<typeof createApp> | null = null;
++
++function getCachedVercelApp() {
++  if (!cachedApp) {
++    cachedApp = createVercelApp();
++  }
++  return cachedApp;
++}
++
++/**
++ * Vercel serverless entry point delegating /api/* requests to the shared Express app.
++ * Lazily validates environment safety guards on cold start without exposing secrets.
++ */
++export default function handler(req: IncomingMessage, res: ServerResponse): void {
++  try {
++    const app = getCachedVercelApp();
++    app(req, res);
++  } catch (err) {
++    const message = err instanceof Error ? err.message : 'Unexpected server initialization error.';
++    console.error('Vercel API initialization failed:', message);
++    if (!res.headersSent) {
++      res.statusCode = 500;
++      res.setHeader('Content-Type', 'application/json; charset=utf-8');
++      res.end(
++        JSON.stringify({
++          error: 'Server configuration error.',
++          code: 'SERVER_CONFIG_ERROR',
++        }),
++      );
++    }
++  }
++}
+diff --git a/vercel.json b/vercel.json
+new file mode 100644
+index 0000000..230fe16
+--- /dev/null
++++ b/vercel.json
+@@ -0,0 +1,25 @@
++{
++  "$schema": "https://openapi.vercel.sh/vercel.json",
++  "framework": "vite",
++  "buildCommand": "npm run build",
++  "outputDirectory": "dist",
++  "functions": {
++    "api/index.ts": {
++      "maxDuration": 60
++    }
++  },
++  "rewrites": [
++    {
++      "source": "/api",
++      "destination": "/api/index"
++    },
++    {
++      "source": "/api/(.*)",
++      "destination": "/api/index"
++    },
++    {
++      "source": "/((?!api(?:/|$)).*)",
++      "destination": "/index.html"
++    }
++  ]
++}
+diff --git a/src/server/config.ts b/src/server/config.ts
+index 0fd3835..8d9725d 100644
+--- a/src/server/config.ts
++++ b/src/server/config.ts
+@@ -278,6 +278,11 @@ export function assertSafeEnvironmentConfig(): ServerConfig {
+   return cachedConfig;
+ }
+ 
++export function isServerlessRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
++  const vercelFlag = env.VERCEL?.trim().toLowerCase();
++  return vercelFlag === '1' || vercelFlag === 'true';
++}
++
+ export const STAGING_ENV_KEYS = [
+   'APP_ENV',
+   'SUPABASE_URL',
+diff --git a/src/server/auth.ts b/src/server/auth.ts
+index c59408e..5d76f78 100644
+--- a/src/server/auth.ts
++++ b/src/server/auth.ts
+@@ -1,5 +1,6 @@
+ import crypto from 'node:crypto';
+ import type { NextFunction, Request, Response } from 'express';
++import { isServerlessRuntime } from './config.js';
+ 
+ export type UserRole = 'ADMIN' | 'RESEARCHER' | 'VIEWER';
+ 
+@@ -158,9 +159,37 @@ export class AuthInputError extends Error {
+   }
+ }
+ 
++export const MIN_STAGING_MOCK_AUTH_SECRET_LENGTH = 32;
++
++/**
++ * Resolves the HMAC signing secret for staging mock authentication.
++ * - When STAGING_MOCK_AUTH_SECRET is provided, enforces >= 32 characters and derives a 32-byte key via SHA-256 (never logs or includes the raw value in errors).
++ * - When unset in Vercel serverless mode, fails closed so tokens never silently break across instances or cold starts.
++ * - When unset in local dev/tests, falls back to an ephemeral per-process random key.
++ */
++export function resolveStagingMockAuthSecret(env: NodeJS.ProcessEnv = process.env): Buffer {
++  const rawSecret = env.STAGING_MOCK_AUTH_SECRET?.trim() || '';
++  if (rawSecret) {
++    if (rawSecret.length < MIN_STAGING_MOCK_AUTH_SECRET_LENGTH) {
++      throw new Error(
++        `STAGING_MOCK_AUTH_SECRET must be at least ${MIN_STAGING_MOCK_AUTH_SECRET_LENGTH} characters long.`,
++      );
++    }
++    return crypto.createHash('sha256').update(rawSecret, 'utf8').digest();
++  }
++
++  if (isServerlessRuntime(env)) {
++    throw new Error(
++      'STAGING_MOCK_AUTH_SECRET is required when running in Vercel serverless mode so staging authentication tokens remain valid across instances and cold starts.',
++    );
++  }
++
++  return crypto.randomBytes(32);
++}
++
+ /**
+  * Development/Test-only authentication provider using in-memory test identities
+- * and ephemeral HMAC-SHA256 bearer tokens. NOT for production authentication.
++ * and HMAC-SHA256 bearer tokens. NOT for production authentication.
+  */
+ export class MockTestAuthProvider implements AuthProvider {
+   readonly name = 'development-mock-auth';
+@@ -171,9 +200,8 @@ export class MockTestAuthProvider implements AuthProvider {
+   private readonly descriptorsById = new Map<string, TestIdentityDescriptor>();
+   private readonly revokedTokenIds = new Set<string>();
+ 
+-  constructor(signingSecret?: Buffer) {
+-    // Ephemeral per-process signing secret (never hardcoded)
+-    this.signingSecret = signingSecret ?? crypto.randomBytes(32);
++  constructor(signingSecret?: Buffer, env: NodeJS.ProcessEnv = process.env) {
++    this.signingSecret = signingSecret ?? resolveStagingMockAuthSecret(env);
+     this.reset();
+   }
+ 
+diff --git a/src/server/jobs.ts b/src/server/jobs.ts
+index fc736aa..0f3a51b 100644
+--- a/src/server/jobs.ts
++++ b/src/server/jobs.ts
+@@ -1,5 +1,6 @@
+ import { randomUUID } from 'node:crypto';
+ import { CollectResearchResult, runCollectResearch } from './collectResearch.js';
++import { isServerlessRuntime } from './config.js';
+ import { EnrichResearchResult, runEnrichResearch } from './enrichResearch.js';
+ import {
+   EVALUATOR_VERSION,
+@@ -1417,11 +1418,14 @@ export async function hydrateAndRecoverJobsFromStorage(options?: {
+   };
+ }
+ 
+-// Background stale-job sweep every 30s; .unref() ensures it never blocks process shutdown
+-const staleSweepTimer = setInterval(() => {
+-  recoverStaleJobs();
+-}, 30_000);
+-staleSweepTimer.unref();
++// Background stale-job sweep every 30s in persistent Node.js mode only; disabled on Vercel serverless.
++// .unref() ensures it never blocks process shutdown or tests.
++if (!isServerlessRuntime()) {
++  const staleSweepTimer = setInterval(() => {
++    recoverStaleJobs();
++  }, 30_000);
++  staleSweepTimer.unref();
++}
+ 
+ export function resetJobsForTests(): void {
+   clearJobsCacheForRestart();
+diff --git a/src/server/scheduler.ts b/src/server/scheduler.ts
+index 3b5c18e..63a59f5 100644
+--- a/src/server/scheduler.ts
++++ b/src/server/scheduler.ts
+@@ -1,4 +1,5 @@
+ import { randomUUID } from 'node:crypto';
++import { isServerlessRuntime } from './config.js';
+ import { logEvent } from './logger.js';
+ import { AspectRatio, BgmPreset, WatermarkPosition } from './media.js';
+ import { ProductionActor, runEndToEndProductionPipeline } from './production.js';
+@@ -703,33 +704,36 @@ export async function hydrateAndRecoverSchedulerFromStorage(options?: {
+   };
+ }
+ 
+-// Lightweight background tick for due schedules (.unref() so shutdown/tests never hang)
+-const scheduleTick = setInterval(() => {
+-  const nowMs = Date.now();
+-  for (const sched of schedulesById.values()) {
+-    if (!sched.enabled || !sched.next_run_at) continue;
+-    const dueMs = Date.parse(sched.next_run_at);
+-    if (!Number.isFinite(dueMs) || dueMs > nowMs) continue;
+-    // Advance next_run_at before firing so it cannot double-fire
+-    sched.next_run_at = sched.interval_minutes
+-      ? new Date(nowMs + sched.interval_minutes * 60_000).toISOString()
+-      : null;
+-    if (!sched.interval_minutes) {
+-      sched.enabled = false;
++// Lightweight background tick for due schedules in persistent Node.js mode only; disabled on Vercel serverless.
++// .unref() so shutdown/tests never hang.
++if (!isServerlessRuntime()) {
++  const scheduleTick = setInterval(() => {
++    const nowMs = Date.now();
++    for (const sched of schedulesById.values()) {
++      if (!sched.enabled || !sched.next_run_at) continue;
++      const dueMs = Date.parse(sched.next_run_at);
++      if (!Number.isFinite(dueMs) || dueMs > nowMs) continue;
++      // Advance next_run_at before firing so it cannot double-fire
++      sched.next_run_at = sched.interval_minutes
++        ? new Date(nowMs + sched.interval_minutes * 60_000).toISOString()
++        : null;
++      if (!sched.interval_minutes) {
++        sched.enabled = false;
++      }
++      sched.updated_at = new Date(nowMs).toISOString();
++      persistSchedule(sched);
++      void enqueueWorkflowRun({
++        action: sched.action,
++        targetId: sched.target_id,
++        scheduleId: sched.id,
++        maxRetries: sched.max_retries,
++        options: sched.options,
++        actor: sched.created_by,
++      }).catch(() => undefined);
+     }
+-    sched.updated_at = new Date(nowMs).toISOString();
+-    persistSchedule(sched);
+-    void enqueueWorkflowRun({
+-      action: sched.action,
+-      targetId: sched.target_id,
+-      scheduleId: sched.id,
+-      maxRetries: sched.max_retries,
+-      options: sched.options,
+-      actor: sched.created_by,
+-    }).catch(() => undefined);
+-  }
+-}, 30_000);
+-scheduleTick.unref();
++  }, 30_000);
++  scheduleTick.unref();
++}
+ 
+ export function resetSchedulerForTests(): void {
+   clearSchedulerCacheForRestart();
+diff --git a/tsconfig.json b/tsconfig.json
+index b1f9852..80bec9f 100644
+--- a/tsconfig.json
++++ b/tsconfig.json
+@@ -13,5 +13,5 @@
+     "isolatedModules": true,
+     "noEmit": true
+   },
+-  "include": ["src", "tests", "server.ts", "vite.config.ts", "vitest.config.ts"]
++  "include": ["src", "api", "tests", "server.ts", "vite.config.ts", "vitest.config.ts"]
+ }
+diff --git a/tests/vercelPhase1.test.ts b/tests/vercelPhase1.test.ts
+new file mode 100644
+index 0000000..7343d56
+--- /dev/null
++++ b/tests/vercelPhase1.test.ts
+@@ -0,0 +1,299 @@
++import fs from 'node:fs';
++import http from 'node:http';
++import path from 'node:path';
++import request from 'supertest';
++import { afterEach, describe, expect, it, vi } from 'vitest';
++import {
++  MIN_STAGING_MOCK_AUTH_SECRET_LENGTH,
++  MockTestAuthProvider,
++  resolveStagingMockAuthSecret,
++} from '../src/server/auth.js';
++import { isServerlessRuntime, loadServerConfig } from '../src/server/config.js';
++import handler, { createVercelApp } from '../api/index.js';
++
++const VALID_TEST_SECRET = 'test-only-staging-signing-secret-0123456789abcdef';
++const ALT_TEST_SECRET = 'other-only-staging-signing-secret-fedcba9876543210';
++
++const ORIGINAL_ENV = { ...process.env };
++
++function restoreEnv(): void {
++  for (const key of Object.keys(process.env)) {
++    if (!(key in ORIGINAL_ENV)) {
++      delete process.env[key];
++    }
++  }
++  Object.assign(process.env, ORIGINAL_ENV);
++}
++
++afterEach(() => {
++  restoreEnv();
++  vi.restoreAllMocks();
++});
++
++describe('Vercel Phase 1 configuration & safety', () => {
++  it('configures vercel.json with Vite dist output, API rewrites, and SPA fallback', () => {
++    const raw = fs.readFileSync(path.resolve('vercel.json'), 'utf8');
++    const config = JSON.parse(raw) as {
++      framework?: string;
++      buildCommand?: string;
++      outputDirectory?: string;
++      functions?: Record<string, { maxDuration?: number }>;
++      rewrites?: Array<{ source: string; destination: string }>;
++    };
++
++    expect(config.framework).toBe('vite');
++    expect(config.buildCommand).toBe('npm run build');
++    expect(config.outputDirectory).toBe('dist');
++    expect(config.functions?.['api/index.ts']?.maxDuration).toBe(60);
++
++    expect(config.rewrites).toEqual(
++      expect.arrayContaining([
++        { source: '/api', destination: '/api/index' },
++        { source: '/api/(.*)', destination: '/api/index' },
++        { source: '/((?!api(?:/|$)).*)', destination: '/index.html' },
++      ]),
++    );
++  });
++
++  it('detects Vercel serverless runtime explicitly', () => {
++    expect(isServerlessRuntime({ VERCEL: '1' })).toBe(true);
++    expect(isServerlessRuntime({ VERCEL: ' true ' })).toBe(true);
++    expect(isServerlessRuntime({ VERCEL: '0' })).toBe(false);
++    expect(isServerlessRuntime({ VERCEL: 'false' })).toBe(false);
++    expect(isServerlessRuntime({})).toBe(false);
++  });
++
++  it('never exposes server secrets via VITE_ prefixes in frontend or api code', () => {
++    const scanTargets = ['index.html', 'src', 'api'];
++    const forbiddenPattern = /VITE_(STAGING_MOCK_AUTH_SECRET|SUPABASE_SECRET_KEY)/;
++
++    const visit = (targetPath: string) => {
++      const fullPath = path.resolve(targetPath);
++      const stat = fs.statSync(fullPath);
++      if (stat.isDirectory()) {
++        for (const entry of fs.readdirSync(fullPath)) {
++          visit(path.join(targetPath, entry));
++        }
++        return;
++      }
++      if (!/\.(ts|tsx|js|jsx|html|css|json)$/.test(targetPath)) return;
++      const content = fs.readFileSync(fullPath, 'utf8');
++      expect(forbiddenPattern.test(content), `Forbidden VITE_ secret in ${targetPath}`).toBe(false);
++    };
++
++    for (const target of scanTargets) {
++      visit(target);
++    }
++  });
++});
++
++describe('STAGING_MOCK_AUTH_SECRET resolution & cross-instance stability', () => {
++  it('derives a deterministic 32-byte key from a valid environment secret', () => {
++    const a = resolveStagingMockAuthSecret({ STAGING_MOCK_AUTH_SECRET: VALID_TEST_SECRET });
++    const b = resolveStagingMockAuthSecret({ STAGING_MOCK_AUTH_SECRET: VALID_TEST_SECRET });
++    const c = resolveStagingMockAuthSecret({ STAGING_MOCK_AUTH_SECRET: ALT_TEST_SECRET });
++
++    expect(a.length).toBe(32);
++    expect(a.equals(b)).toBe(true);
++    expect(a.equals(c)).toBe(false);
++  });
++
++  it('rejects short secrets without leaking the raw secret value', () => {
++    const shortSecret = 'too-short-secret-value';
++    expect(shortSecret.length).toBeLessThan(MIN_STAGING_MOCK_AUTH_SECRET_LENGTH);
++
++    let caughtMessage = '';
++    try {
++      resolveStagingMockAuthSecret({ STAGING_MOCK_AUTH_SECRET: shortSecret });
++    } catch (err) {
++      caughtMessage = err instanceof Error ? err.message : String(err);
++    }
++
++    expect(caughtMessage).toContain('STAGING_MOCK_AUTH_SECRET');
++    expect(caughtMessage).not.toContain(shortSecret);
++  });
++
++  it('fails closed in Vercel serverless mode when STAGING_MOCK_AUTH_SECRET is unset', () => {
++    expect(() => resolveStagingMockAuthSecret({ VERCEL: '1' })).toThrow(
++      /STAGING_MOCK_AUTH_SECRET is required/i,
++    );
++  });
++
++  it('falls back to distinct ephemeral keys in non-serverless local mode', () => {
++    const a = resolveStagingMockAuthSecret({});
++    const b = resolveStagingMockAuthSecret({});
++    expect(a.length).toBe(32);
++    expect(b.length).toBe(32);
++    expect(a.equals(b)).toBe(false);
++  });
++
++  it('verifies tokens across separate MockTestAuthProvider instances sharing the secret', async () => {
++    const env = { VERCEL: '1', STAGING_MOCK_AUTH_SECRET: VALID_TEST_SECRET };
++    const instance1 = new MockTestAuthProvider(undefined, env);
++    const instance2 = new MockTestAuthProvider(undefined, env);
++    const wrongSecretInstance = new MockTestAuthProvider(undefined, {
++      VERCEL: '1',
++      STAGING_MOCK_AUTH_SECRET: ALT_TEST_SECRET,
++    });
++
++    const issued = await instance1.issueTestToken('test-admin');
++    const verified = await instance2.verifyToken(issued.token);
++    const rejected = await wrongSecretInstance.verifyToken(issued.token);
++
++    expect(verified.authenticated).toBe(true);
++    expect(verified.user?.id).toBe('test-admin');
++    expect(verified.user?.role).toBe('ADMIN');
++    expect(rejected.authenticated).toBe(false);
++    expect(rejected.errorCode).toBe('INVALID_TOKEN');
++  });
++});
++
++describe('Vercel Express entry point (api/index.ts)', () => {
++  it('serves /api/health, enforces auth on /api/state, and returns JSON 404 for unknown API routes', async () => {
++    const config = loadServerConfig({ APP_ENV: 'staging' });
++    const app = createVercelApp({
++      config,
++      authProvider: new MockTestAuthProvider(undefined, {
++        VERCEL: '1',
++        STAGING_MOCK_AUTH_SECRET: VALID_TEST_SECRET,
++      }),
++    });
++
++    const health = await request(app).get('/api/health');
++    expect(health.status).toBe(200);
++    expect(health.body).toEqual({
++      ok: true,
++      appEnv: 'staging',
++      supabaseConfigured: false,
++    });
++
++    const state = await request(app).get('/api/state');
++    expect(state.status).toBe(401);
++
++    const missing = await request(app).get('/api/does-not-exist');
++    expect(missing.status).toBe(404);
++    expect(missing.body).toEqual({ error: 'API route not found.' });
++  });
++
++  it('keeps bearer sessions valid across cold-started Vercel app instances', async () => {
++    process.env.APP_ENV = 'staging';
++    process.env.VERCEL = '1';
++    process.env.STAGING_MOCK_AUTH_SECRET = VALID_TEST_SECRET;
++
++    const coldStart1 = createVercelApp();
++    const loginRes = await request(coldStart1)
++      .post('/api/auth/login')
++      .send({ identityId: 'test-researcher' });
++    expect(loginRes.status).toBe(200);
++    const token = loginRes.body.token as string;
++    expect(typeof token).toBe('string');
++
++    const coldStart2 = createVercelApp();
++    const sessionRes = await request(coldStart2)
++      .get('/api/auth/session')
++      .set('Authorization', `Bearer ${token}`);
++    expect(sessionRes.status).toBe(200);
++    expect(sessionRes.body.authenticated).toBe(true);
++    expect(sessionRes.body.user?.id).toBe('test-researcher');
++  });
++
++  it('handles HTTP requests via the default exported Vercel handler', async () => {
++    process.env.APP_ENV = 'staging';
++    process.env.VERCEL = '1';
++    process.env.STAGING_MOCK_AUTH_SECRET = VALID_TEST_SECRET;
++
++    const server = http.createServer((req, res) => handler(req, res));
++    try {
++      const res = await request(server).get('/api/health');
++      expect(res.status).toBe(200);
++      expect(res.body).toEqual({
++        ok: true,
++        appEnv: 'staging',
++        supabaseConfigured: false,
++      });
++    } finally {
++      server.close();
++    }
++  });
++
++  it('rejects APP_ENV=production on Vercel startup', () => {
++    process.env.APP_ENV = 'production';
++    process.env.VERCEL = '1';
++    process.env.STAGING_MOCK_AUTH_SECRET = VALID_TEST_SECRET;
++
++    expect(() => createVercelApp()).toThrow(/APP_ENV cannot be production/i);
++  });
++
++  it('validates staging Supabase safety guard without leaking secret keys', () => {
++    const fakeSecretKey = 'sb_secret_super_sensitive_do_not_leak';
++    process.env.APP_ENV = 'staging';
++    process.env.VERCEL = '1';
++    process.env.STAGING_MOCK_AUTH_SECRET = VALID_TEST_SECRET;
++    process.env.SUPABASE_URL = 'https://prod-project.supabase.co';
++    process.env.SUPABASE_SECRET_KEY = fakeSecretKey;
++
++    let caughtMessage = '';
++    try {
++      createVercelApp();
++    } catch (err) {
++      caughtMessage = err instanceof Error ? err.message : String(err);
++    }
++
++    expect(caughtMessage).toMatch(/Staging safety guard/i);
++    expect(caughtMessage).not.toContain(fakeSecretKey);
++  });
++
++  it('returns sanitized 500 JSON from handler when STAGING_MOCK_AUTH_SECRET is missing on Vercel', async () => {
++    vi.resetModules();
++    vi.spyOn(console, 'error').mockImplementation(() => undefined);
++
++    process.env.APP_ENV = 'staging';
++    process.env.VERCEL = '1';
++    delete process.env.STAGING_MOCK_AUTH_SECRET;
++
++    const { default: freshHandler } = await import('../api/index.js');
++    const server = http.createServer((req, res) => freshHandler(req, res));
++    try {
++      const res = await request(server).get('/api/health');
++      expect(res.status).toBe(500);
++      expect(res.body).toEqual({
++        error: 'Server configuration error.',
++        code: 'SERVER_CONFIG_ERROR',
++      });
++    } finally {
++      server.close();
++    }
++  });
++});
++
++describe('Module-level background timer suppression on Vercel', () => {
++  it('does not register jobs or scheduler intervals when VERCEL=1', async () => {
++    vi.resetModules();
++    process.env.APP_ENV = 'staging';
++    process.env.VERCEL = '1';
++
++    const fakeTimer = { unref: vi.fn() } as unknown as ReturnType<typeof setInterval>;
++    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockReturnValue(fakeTimer);
++
++    await import('../src/server/jobs.js');
++    await import('../src/server/scheduler.js');
++
++    expect(setIntervalSpy).not.toHaveBeenCalled();
++  });
++
++  it('registers unref-ed jobs and scheduler intervals outside Vercel', async () => {
++    vi.resetModules();
++    process.env.APP_ENV = 'staging';
++    delete process.env.VERCEL;
++
++    const unrefSpy = vi.fn();
++    const fakeTimer = { unref: unrefSpy } as unknown as ReturnType<typeof setInterval>;
++    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockReturnValue(fakeTimer);
++
++    await import('../src/server/jobs.js');
++    await import('../src/server/scheduler.js');
++
++    expect(setIntervalSpy).toHaveBeenCalledTimes(2);
++    expect(unrefSpy).toHaveBeenCalledTimes(2);
++  });
++});
