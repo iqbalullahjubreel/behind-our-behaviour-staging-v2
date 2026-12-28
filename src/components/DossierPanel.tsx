@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookMarked,
@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Scale,
   ShieldAlert,
+  Sparkles,
 } from 'lucide-react';
 
 type DossierReviewStatus = 'draft' | 'reviewed';
@@ -197,6 +198,136 @@ interface DossierCounts {
   evidence_gaps_count: number;
 }
 
+export interface AiResearchBrief {
+  id: string;
+  dossier_id: string;
+  content_id: string;
+  topic: string;
+  agent_version: string;
+  provider: string;
+  model: string;
+  model_version: string | null;
+  is_ai_generated: true;
+  evidence_scope: 'title_and_abstract_only';
+  disclaimer: string;
+  generated_at: string;
+  created_by: DossierActor | null;
+  review_status: DossierReviewStatus;
+  review_notes: string | null;
+  reviewed_by: DossierActor | null;
+  reviewed_at: string | null;
+  validation_status: 'validated' | 'validated_with_warnings' | 'flagged_weak_corpus';
+  validation_summary: {
+    total_claims_checked: number;
+    valid_cited_claims: number;
+    rejected_or_flagged_claims: number;
+    invalid_reference_ids_removed: string[];
+    corpus_warnings: string[];
+  };
+  usage: {
+    prompt_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    call_count: number;
+    batch_count: number;
+    total_latency_ms: number;
+  };
+  corpus_assessment: {
+    status: 'aligned' | 'mixed' | 'mismatched' | 'insufficient';
+    total_papers: number;
+    relevant_count: number;
+    borderline_count: number;
+    off_topic_count: number;
+    title_only_count: number;
+    mismatch_ratio: number;
+    warnings: string[];
+  };
+  executive_summary: string;
+  supported_findings: Array<{
+    id: string;
+    claim_category: 'supported_finding' | 'interpretation';
+    statement: string;
+    reference_ids: string[];
+    confidence: number;
+    caveat: string;
+  }>;
+  interpretations: Array<{
+    id: string;
+    claim_category: 'supported_finding' | 'interpretation';
+    statement: string;
+    reference_ids: string[];
+    confidence: number;
+    caveat: string;
+  }>;
+  paper_appraisals: Array<{
+    reference_id: string;
+    paper_id: string;
+    title: string;
+    evidence_scope: 'abstract_only' | 'title_only';
+    relevance_score: number;
+    relevance_verdict: 'relevant' | 'borderline' | 'off_topic';
+    relevance_rationale: string;
+    research_design: string;
+    population: string;
+    key_findings: string[];
+    evidence_strength: 'moderate_abstract' | 'limited_abstract' | 'title_only' | 'weak';
+    limitations: string[];
+    mechanisms: string[];
+    confidence: number;
+  }>;
+  mechanisms_and_patterns: Array<{
+    id: string;
+    name: string;
+    description: string;
+    claim_category: 'supported_finding' | 'interpretation' | 'hypothesis';
+    reference_ids: string[];
+    confidence: number;
+    caveat: string;
+  }>;
+  synthesis: {
+    agreements: Array<{
+      id: string;
+      theme: string;
+      summary: string;
+      claim_category: 'supported_finding' | 'interpretation';
+      reference_ids: string[];
+      confidence: number;
+    }>;
+    contradictions: Array<{
+      id: string;
+      issue: string;
+      summary: string;
+      claim_category: 'supported_finding' | 'interpretation';
+      reference_ids: string[];
+      possible_reason: string;
+    }>;
+    research_gaps: Array<{
+      id: string;
+      gap: string;
+      why_it_matters: string;
+      severity: 'high' | 'medium' | 'low';
+      reference_ids: string[];
+    }>;
+  };
+  story_angles: Array<{
+    id: string;
+    claim_category: 'hypothesis' | 'creative_addition';
+    title: string;
+    hook: string;
+    central_tension: string;
+    psychological_mechanisms: string[];
+    evidence_caveats: string;
+    reference_ids: string[];
+    evidence_strength: 'moderate_abstract' | 'limited_abstract' | 'title_only' | 'weak';
+  }>;
+  flagged_claims: Array<{
+    section: string;
+    claim_text: string;
+    reason: string;
+    invalid_reference_ids: string[];
+  }>;
+}
+
 export interface ResearchDossier {
   id: string;
   content_id: string;
@@ -228,9 +359,11 @@ export interface ResearchDossier {
   unsupported_claims: UnsupportedClaimFlag[];
   claim_validation_results?: ClaimValidationResult[];
   traceability: DossierTraceabilitySummary;
+  ai_research_brief?: AiResearchBrief | null;
 }
 
 type DossierTab =
+  | 'ai_brief'
   | 'findings'
   | 'interpretations'
   | 'methods'
@@ -260,10 +393,13 @@ export function DossierPanel({
   const [selectedDossierId, setSelectedDossierId] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [analyzingAi, setAnalyzingAi] = useState(false);
   const [savingReview, setSavingReview] = useState(false);
+  const [savingAiReview, setSavingAiReview] = useState(false);
   const [activeTab, setActiveTab] = useState<DossierTab>('findings');
   const [highlightedRefId, setHighlightedRefId] = useState<string | null>(null);
   const [reviewNotesDraft, setReviewNotesDraft] = useState('');
+  const [aiReviewNotesDraft, setAiReviewNotesDraft] = useState('');
 
   const loadDossiers = useCallback(
     async (preferredId?: string) => {
@@ -306,8 +442,9 @@ export function DossierPanel({
 
   useEffect(() => {
     setReviewNotesDraft(activeDossier?.review_notes ?? '');
+    setAiReviewNotesDraft(activeDossier?.ai_research_brief?.review_notes ?? '');
     setHighlightedRefId(null);
-  }, [activeDossier?.id, activeDossier?.review_notes]);
+  }, [activeDossier?.id, activeDossier?.review_notes, activeDossier?.ai_research_brief?.review_notes]);
 
   const referenceMap = useMemo(() => {
     const map = new Map<string, DossierReference>();
@@ -378,6 +515,75 @@ export function DossierPanel({
     }
   }
 
+  async function handleRunAiAnalysis() {
+    if (!activeDossier || !canWrite || analyzingAi) return;
+    setAnalyzingAi(true);
+    try {
+      const res = await apiFetch(
+        `/api/dossiers/${encodeURIComponent(activeDossier.id)}/analyze`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        const suffix = data.deterministicDossierPreserved
+          ? ' Your deterministic dossier was preserved unchanged.'
+          : '';
+        throw new Error(`${data.error || 'AI research analysis failed.'}${suffix}`);
+      }
+      const updated = data as ResearchDossier;
+      setDossiers((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      setActiveTab('ai_brief');
+      const brief = updated.ai_research_brief;
+      if (brief) {
+        onNotice(
+          `AI research brief generated via ${brief.model} (${brief.paper_appraisals.length} papers appraised, ${brief.story_angles.length} story angles, status: ${brief.validation_status.replace(/_/g, ' ')}).`,
+          brief.validation_status === 'validated' ? 'success' : 'warning',
+        );
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'AI research analysis failed.');
+    } finally {
+      setAnalyzingAi(false);
+    }
+  }
+
+  async function handleUpdateAiBriefReview(nextStatus: DossierReviewStatus) {
+    if (!activeDossier?.ai_research_brief || !canWrite) return;
+    setSavingAiReview(true);
+    try {
+      const res = await apiFetch(
+        `/api/dossiers/${encodeURIComponent(activeDossier.id)}/ai-brief/review`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: nextStatus,
+            reviewNotes: aiReviewNotesDraft.trim() || undefined,
+          }),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to update AI brief review status.');
+      }
+      const updated = data as ResearchDossier;
+      setDossiers((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      onNotice(
+        nextStatus === 'reviewed'
+          ? `Marked AI research brief on #${updated.id.slice(0, 8)} as reviewed.`
+          : `Returned AI research brief on #${updated.id.slice(0, 8)} to draft.`,
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to update AI brief review status.');
+    } finally {
+      setSavingAiReview(false);
+    }
+  }
+
   function jumpToReference(refId: string) {
     setHighlightedRefId(refId);
     setActiveTab('references');
@@ -445,6 +651,25 @@ export function DossierPanel({
             )}
             Generate Draft Dossier
           </button>
+          {activeDossier && (
+            <button
+              type="button"
+              onClick={() => void handleRunAiAnalysis()}
+              disabled={!canWrite || analyzingAi || activeDossier.references.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-md border border-indigo-700 bg-indigo-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {analyzingAi ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              {analyzingAi
+                ? 'Analyzing Abstracts...'
+                : activeDossier.ai_research_brief
+                  ? 'Re-run AI Analysis'
+                  : 'Run AI Analysis'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -555,6 +780,13 @@ export function DossierPanel({
             {(
               [
                 [
+                  'ai_brief',
+                  activeDossier.ai_research_brief
+                    ? `AI Research Brief (${activeDossier.ai_research_brief.review_status})`
+                    : 'AI Research Brief',
+                  Sparkles,
+                ],
+                [
                   'findings',
                   `Findings & Excerpts (${activeDossier.counts.findings_count} / ${activeDossier.findings.length})`,
                   FileText,
@@ -609,6 +841,20 @@ export function DossierPanel({
 
           {/* Tab Content */}
           <div className="min-h-[140px]">
+            {activeTab === 'ai_brief' && (
+              <AiResearchBriefView
+                brief={activeDossier.ai_research_brief ?? null}
+                canWrite={canWrite}
+                analyzing={analyzingAi}
+                savingReview={savingAiReview}
+                reviewNotesDraft={aiReviewNotesDraft}
+                onReviewNotesChange={setAiReviewNotesDraft}
+                onRunAnalysis={() => void handleRunAiAnalysis()}
+                onUpdateReview={(status) => void handleUpdateAiBriefReview(status)}
+                renderRefBadges={renderRefBadges}
+              />
+            )}
+
             {activeTab === 'findings' && (
               <div className="space-y-3">
                 {activeDossier.findings.length === 0 ? (
@@ -1253,5 +1499,472 @@ function VerificationBadge({ status }: { status: VerificationStatus }) {
     <span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-semibold text-red-900">
       Flagged Unsupported
     </span>
+  );
+}
+
+function AiResearchBriefView({
+  brief,
+  canWrite,
+  analyzing,
+  savingReview,
+  reviewNotesDraft,
+  onReviewNotesChange,
+  onRunAnalysis,
+  onUpdateReview,
+  renderRefBadges,
+}: {
+  brief: AiResearchBrief | null;
+  canWrite: boolean;
+  analyzing: boolean;
+  savingReview: boolean;
+  reviewNotesDraft: string;
+  onReviewNotesChange: (next: string) => void;
+  onRunAnalysis: () => void;
+  onUpdateReview: (status: DossierReviewStatus) => void;
+  renderRefBadges: (refIds: string[]) => ReactNode;
+}) {
+  if (!brief) {
+    return (
+      <div className="rounded-md border border-dashed border-stone-300 bg-stone-50/70 px-4 py-8 text-center">
+        <Sparkles className="mx-auto h-5 w-5 text-indigo-700" />
+        <p className="mt-2 text-xs font-medium text-stone-800">
+          No AI Research Intelligence Brief has been generated for this dossier yet.
+        </p>
+        <p className="mt-1 text-[11px] text-stone-600">
+          Running AI analysis appraises each paper in batches, checks topic alignment, synthesizes
+          mechanisms, agreements, contradictions, gaps, and story angles from titles and abstracts
+          only. Your deterministic dossier stays completely unchanged.
+        </p>
+        {canWrite && (
+          <button
+            type="button"
+            disabled={analyzing}
+            onClick={onRunAnalysis}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-indigo-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-800 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {analyzing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5" />
+            )}
+            {analyzing ? 'Analyzing Abstracts...' : 'Run AI Analysis'}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  const validationBadge =
+    brief.validation_status === 'validated'
+      ? { label: 'Validated', style: 'bg-emerald-100 text-emerald-900 border-emerald-200' }
+      : brief.validation_status === 'flagged_weak_corpus'
+        ? { label: 'Weak / Mismatched Corpus', style: 'bg-red-100 text-red-900 border-red-200' }
+        : { label: 'Validated w/ Warnings', style: 'bg-amber-100 text-amber-900 border-amber-200' };
+
+  return (
+    <div className="space-y-4">
+      {/* AI Disclaimer & Badges */}
+      <div className="rounded-md border border-indigo-200 bg-indigo-50/70 p-3 text-xs text-indigo-950">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1 rounded bg-indigo-700 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+            <Sparkles className="h-3 w-3" />
+            AI-Generated ({brief.model})
+          </span>
+          <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-950">
+            Abstract-Only (Not Full Text)
+          </span>
+          <ReviewStatusBadge status={brief.review_status} />
+          <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${validationBadge.style}`}>
+            {validationBadge.label}
+          </span>
+        </div>
+        <p className="mt-2 leading-relaxed">{brief.disclaimer}</p>
+        <div className="mt-2 flex flex-wrap gap-3 font-mono text-[10px] text-indigo-900/80">
+          <span>Generated: {new Date(brief.generated_at).toLocaleString()}</span>
+          <span>Batches: {brief.usage.batch_count}</span>
+          <span>Tokens: {brief.usage.total_tokens}</span>
+          <span>Latency: {(brief.usage.total_latency_ms / 1000).toFixed(1)}s</span>
+          <span>Valid cited: {brief.validation_summary.valid_cited_claims}</span>
+          <span>Flagged/rejected: {brief.validation_summary.rejected_or_flagged_claims}</span>
+          {brief.validation_summary.invalid_reference_ids_removed.length > 0 && (
+            <span>
+              Invalid IDs removed: {brief.validation_summary.invalid_reference_ids_removed.join(', ')}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Corpus Quality Warning Banner */}
+      {brief.corpus_assessment.warnings.length > 0 && (
+        <div
+          className={`flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs ${
+            brief.corpus_assessment.status === 'mismatched' ||
+            brief.corpus_assessment.status === 'insufficient'
+              ? 'border-red-300 bg-red-50 text-red-950'
+              : 'border-amber-300 bg-amber-50 text-amber-950'
+          }`}
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="space-y-1">
+            <div className="font-semibold uppercase tracking-wide text-[10px]">
+              Corpus Alignment: {brief.corpus_assessment.status} (
+              {brief.corpus_assessment.relevant_count} relevant,{' '}
+              {brief.corpus_assessment.borderline_count} borderline,{' '}
+              {brief.corpus_assessment.off_topic_count} off-topic,{' '}
+              {brief.corpus_assessment.title_only_count} title-only)
+            </div>
+            {brief.corpus_assessment.warnings.map((w, idx) => (
+              <p key={idx}>{w}</p>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Executive Summary */}
+      <div className="rounded-md border border-stone-200 bg-white p-3">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-600">
+          Executive Summary
+        </h3>
+        <p className="mt-1.5 text-xs leading-relaxed text-stone-900">{brief.executive_summary}</p>
+      </div>
+
+      {/* Supported Findings vs Interpretations */}
+      <div className="grid gap-4 md:grid-cols-2">
+        <div className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-emerald-800">
+            Supported Findings (Abstract-Based) ({brief.supported_findings.length})
+          </h3>
+          {brief.supported_findings.length === 0 ? (
+            <p className="rounded border border-stone-200 bg-stone-50 p-3 text-xs italic text-stone-500">
+              No supported findings retained after citation validation.
+            </p>
+          ) : (
+            brief.supported_findings.map((item) => (
+              <div key={item.id} className="rounded-md border border-emerald-200 bg-emerald-50/50 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
+                    Supported Finding • {Math.round(item.confidence * 100)}% conf
+                  </span>
+                  {renderRefBadges(item.reference_ids)}
+                </div>
+                <p className="mt-2 text-stone-900">{item.statement}</p>
+                <p className="mt-1 text-[11px] text-stone-600">{item.caveat}</p>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-blue-800">
+            Tentative Interpretations ({brief.interpretations.length})
+          </h3>
+          {brief.interpretations.length === 0 ? (
+            <p className="rounded border border-stone-200 bg-stone-50 p-3 text-xs italic text-stone-500">
+              No tentative interpretations retained.
+            </p>
+          ) : (
+            brief.interpretations.map((item) => (
+              <div key={item.id} className="rounded-md border border-blue-200 bg-blue-50/50 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-900">
+                    Interpretation • {Math.round(item.confidence * 100)}% conf
+                  </span>
+                  {renderRefBadges(item.reference_ids)}
+                </div>
+                <p className="mt-2 text-stone-900">{item.statement}</p>
+                <p className="mt-1 text-[11px] text-stone-600">{item.caveat}</p>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* Mechanisms & Behavioural Patterns */}
+      <div className="space-y-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-600">
+          Psychological Mechanisms &amp; Behavioural Patterns ({brief.mechanisms_and_patterns.length})
+        </h3>
+        {brief.mechanisms_and_patterns.length === 0 ? (
+          <p className="rounded border border-stone-200 bg-stone-50 p-3 text-xs italic text-stone-500">
+            No mechanisms synthesized from the aligned corpus.
+          </p>
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2">
+            {brief.mechanisms_and_patterns.map((m) => (
+              <div key={m.id} className="rounded-md border border-stone-200 bg-stone-50/60 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="rounded bg-stone-200 px-1.5 py-0.5 text-[10px] font-semibold text-stone-800">
+                    {m.claim_category.replace(/_/g, ' ')}
+                  </span>
+                  {renderRefBadges(m.reference_ids)}
+                </div>
+                <h4 className="mt-1.5 text-sm font-semibold text-stone-900">{m.name}</h4>
+                <p className="mt-1 text-stone-800">{m.description}</p>
+                <p className="mt-1 text-[11px] text-stone-500">{m.caveat}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Cross-Study Synthesis */}
+      <div className="grid gap-4 md:grid-cols-3">
+        <div className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-emerald-800">
+            Agreements ({brief.synthesis.agreements.length})
+          </h3>
+          {brief.synthesis.agreements.map((a) => (
+            <div key={a.id} className="rounded-md border border-emerald-200 bg-emerald-50/40 p-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="font-semibold text-emerald-950">{a.theme}</span>
+                {renderRefBadges(a.reference_ids)}
+              </div>
+              <p className="mt-1 text-stone-800">{a.summary}</p>
+            </div>
+          ))}
+        </div>
+
+        <div className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-amber-800">
+            Contradictions ({brief.synthesis.contradictions.length})
+          </h3>
+          {brief.synthesis.contradictions.map((c) => (
+            <div key={c.id} className="rounded-md border border-amber-200 bg-amber-50/50 p-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="font-semibold text-amber-950">{c.issue}</span>
+                {renderRefBadges(c.reference_ids)}
+              </div>
+              <p className="mt-1 text-stone-800">{c.summary}</p>
+              <p className="mt-1 text-[11px] text-amber-900">Possible reason: {c.possible_reason}</p>
+            </div>
+          ))}
+        </div>
+
+        <div className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-700">
+            Research Gaps ({brief.synthesis.research_gaps.length})
+          </h3>
+          {brief.synthesis.research_gaps.map((g) => (
+            <div key={g.id} className="rounded-md border border-stone-200 bg-stone-50 p-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold uppercase border border-stone-200">
+                  {g.severity}
+                </span>
+                {renderRefBadges(g.reference_ids)}
+              </div>
+              <p className="mt-1 font-medium text-stone-900">{g.gap}</p>
+              <p className="mt-0.5 text-[11px] text-stone-600">{g.why_it_matters}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Story Angles */}
+      <div className="space-y-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-600">
+          AI Story Angles ({brief.story_angles.length}) — Hypotheses Requiring Human Review
+        </h3>
+        {brief.story_angles.length === 0 ? (
+          <p className="rounded border border-stone-200 bg-stone-50 p-3 text-xs italic text-stone-500">
+            No story angles generated.
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {brief.story_angles.map((angle) => (
+              <div key={angle.id} className="rounded-md border border-indigo-200 bg-white p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
+                      {angle.claim_category === 'creative_addition'
+                        ? 'Creative Addition'
+                        : 'Research Hypothesis'}
+                    </span>
+                    <span className="rounded bg-stone-200 px-1.5 py-0.5 text-[10px] font-medium text-stone-700">
+                      {angle.evidence_strength.replace(/_/g, ' ')}
+                    </span>
+                  </div>
+                  {renderRefBadges(angle.reference_ids)}
+                </div>
+                <h4 className="mt-2 text-sm font-semibold text-stone-900">{angle.title}</h4>
+                <p className="mt-1 font-medium text-stone-800">Hook: {angle.hook}</p>
+                {angle.central_tension && (
+                  <p className="mt-1 text-stone-700">Central tension: {angle.central_tension}</p>
+                )}
+                {angle.psychological_mechanisms.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {angle.psychological_mechanisms.map((mech) => (
+                      <span
+                        key={mech}
+                        className="rounded border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[10px] text-stone-700"
+                      >
+                        {mech}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <p className="mt-1.5 text-[11px] text-amber-900">Caveat: {angle.evidence_caveats}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Per-Paper Appraisals */}
+      <div className="space-y-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-600">
+          Per-Paper Semantic Appraisals ({brief.paper_appraisals.length})
+        </h3>
+        <div className="overflow-x-auto rounded-md border border-stone-200">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-stone-50 text-[10px] uppercase text-stone-500">
+              <tr className="border-b border-stone-200">
+                <th className="px-2.5 py-2">Ref</th>
+                <th className="px-2.5 py-2">Relevance</th>
+                <th className="px-2.5 py-2">Design &amp; Population</th>
+                <th className="px-2.5 py-2">Strength / Scope</th>
+                <th className="px-2.5 py-2">Key Findings &amp; Limits</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-stone-100">
+              {brief.paper_appraisals.map((a) => (
+                <tr key={a.reference_id}>
+                  <td className="px-2.5 py-2 align-top font-mono font-semibold text-stone-900">
+                    {renderRefBadges([a.reference_id])}
+                  </td>
+                  <td className="px-2.5 py-2 align-top">
+                    <span
+                      className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        a.relevance_verdict === 'relevant'
+                          ? 'bg-emerald-100 text-emerald-900'
+                          : a.relevance_verdict === 'off_topic'
+                            ? 'bg-red-100 text-red-900'
+                            : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {a.relevance_verdict.replace(/_/g, ' ')} ({a.relevance_score}/100)
+                    </span>
+                    <div className="mt-1 text-[11px] text-stone-600">{a.relevance_rationale}</div>
+                  </td>
+                  <td className="px-2.5 py-2 align-top text-[11px] text-stone-700">
+                    <div>
+                      <strong>Design:</strong> {a.research_design}
+                    </div>
+                    <div className="mt-0.5">
+                      <strong>Pop:</strong> {a.population}
+                    </div>
+                  </td>
+                  <td className="px-2.5 py-2 align-top text-[11px]">
+                    <div className="font-medium text-stone-800">
+                      {a.evidence_strength.replace(/_/g, ' ')}
+                    </div>
+                    <div className="text-stone-500">{a.evidence_scope.replace(/_/g, ' ')}</div>
+                    <div className="font-mono text-[10px] text-stone-500">
+                      conf: {Math.round(a.confidence * 100)}%
+                    </div>
+                  </td>
+                  <td className="px-2.5 py-2 align-top text-[11px] text-stone-700">
+                    {a.key_findings.length > 0 ? (
+                      <ul className="list-disc space-y-0.5 pl-4">
+                        {a.key_findings.slice(0, 2).map((kf, idx) => (
+                          <li key={idx}>{kf}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <span className="italic text-stone-400">No findings extracted</span>
+                    )}
+                    {a.limitations.length > 0 && (
+                      <div className="mt-1 text-amber-900">
+                        Limits: {a.limitations.slice(0, 2).join('; ')}
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Flagged / Rejected Claims */}
+      {brief.flagged_claims.length > 0 && (
+        <div className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-red-700">
+            Citation &amp; Safety Flags ({brief.flagged_claims.length})
+          </h3>
+          {brief.flagged_claims.map((flag, idx) => (
+            <div key={idx} className="rounded-md border border-red-200 bg-red-50/70 p-2.5 text-xs text-red-950">
+              <div className="font-semibold">
+                [{flag.section}] {flag.reason}
+              </div>
+              <p className="mt-0.5 text-[11px]">“{flag.claim_text}”</p>
+              {flag.invalid_reference_ids.length > 0 && (
+                <div className="mt-0.5 font-mono text-[10px] text-red-800">
+                  Removed IDs: {flag.invalid_reference_ids.join(', ')}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Independent AI Brief Human Review */}
+      <div className="rounded-md border border-indigo-200 bg-indigo-50/40 p-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex-1 space-y-2">
+            <label
+              htmlFor={`ai-brief-review-notes-${brief.id}`}
+              className="block text-xs font-semibold uppercase tracking-wide text-indigo-900"
+            >
+              AI Brief Human Review Notes
+            </label>
+            <textarea
+              id={`ai-brief-review-notes-${brief.id}`}
+              rows={2}
+              value={reviewNotesDraft}
+              onChange={(e) => onReviewNotesChange(e.target.value)}
+              disabled={!canWrite || savingReview}
+              placeholder="Confirm citation checks, corpus caveats, or which story angles are approved for Story Studio..."
+              className="w-full rounded border border-indigo-200 bg-white px-2.5 py-1.5 text-xs text-stone-800 focus:border-indigo-500 focus:outline-none disabled:bg-stone-100"
+            />
+            {brief.reviewed_by && brief.reviewed_at && (
+              <div className="flex items-center gap-1.5 text-[11px] text-emerald-800">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>
+                  AI brief reviewed by <strong>{brief.reviewed_by.userId}</strong> (
+                  {brief.reviewed_by.role}) on {new Date(brief.reviewed_at).toLocaleString()}
+                </span>
+              </div>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-2 sm:pt-6">
+            {brief.review_status === 'reviewed' ? (
+              <button
+                type="button"
+                disabled={!canWrite || savingReview}
+                onClick={() => onUpdateReview('draft')}
+                className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+              >
+                {savingReview && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Return AI Brief to Draft
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!canWrite || savingReview}
+                onClick={() => onUpdateReview('reviewed')}
+                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+              >
+                {savingReview ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                )}
+                Mark AI Brief Reviewed
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }

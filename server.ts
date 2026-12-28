@@ -44,6 +44,11 @@ import {
   reviewResearchDossier,
 } from './src/server/dossier.js';
 import {
+  ResearchAgentError,
+  analyzeDossierWithAi,
+  reviewDossierAiBrief,
+} from './src/server/researchAgent.js';
+import {
   AuthInputError,
   AuthProvider,
   MockTestAuthProvider,
@@ -676,6 +681,76 @@ export function createApp(options?: {
           return res.status(error.statusCode).json({ error: error.message });
         }
         const msg = error instanceof Error ? error.message : 'Failed to update dossier review';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/dossiers/:dossierId/analyze',
+    requireAuth,
+    requirePermission('research:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const actor = { userId: req.auth.user.id, role: req.auth.user.role };
+        const batchSize =
+          typeof req.body?.batchSize === 'number' ? req.body.batchSize : undefined;
+        const result = await analyzeDossierWithAi(req.params.dossierId, {
+          actor,
+          batchSize,
+        });
+        logEvent({
+          category: 'research',
+          message: `Generated draft AI research brief for dossier #${req.params.dossierId.slice(0, 8)} using ${result.aiResearchBrief.model} (${result.aiResearchBrief.validation_status}).`,
+          actor,
+        });
+        return res.json({
+          ...result.dossier,
+          fallback: null,
+          deterministicDossierPreserved: true,
+        });
+      } catch (error) {
+        if (error instanceof ResearchAgentError) {
+          return res.status(error.statusCode).json({
+            error: error.message,
+            code: error.code,
+            fallback: 'deterministic_dossier',
+            deterministicDossierPreserved: true,
+          });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to run AI research analysis';
+        return res.status(500).json({
+          error: msg,
+          fallback: 'deterministic_dossier',
+          deterministicDossierPreserved: true,
+        });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/dossiers/:dossierId/ai-brief/review',
+    requireAuth,
+    requirePermission('research:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const updated = await reviewDossierAiBrief(req.params.dossierId, {
+          status: req.body?.status,
+          reviewNotes: req.body?.reviewNotes,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ResearchAgentError) {
+          return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update AI brief review';
         return res.status(500).json({ error: msg });
       }
     },

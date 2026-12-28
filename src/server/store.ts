@@ -795,6 +795,35 @@ export const store = {
     return repo.saveDossier(updated);
   },
 
+  async saveDossierAiBrief(
+    dossierId: string,
+    aiBrief: NonNullable<ResearchDossier['ai_research_brief']>,
+    actor?: DossierActor,
+  ): Promise<ResearchDossier | null> {
+    const repo = getStorageRepository();
+    const existing = await repo.getDossier(dossierId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const updated: ResearchDossier = {
+      ...existing,
+      ai_research_brief: aiBrief,
+      updated_at: now,
+    };
+    const saved = await repo.saveDossier(updated);
+    if (actor) {
+      await repo.appendDossierReview({
+        id: createHistoryId('drev'),
+        dossier_id: dossierId,
+        from_status: existing.review_status,
+        to_status: existing.review_status,
+        review_notes: `AI research brief (${aiBrief.model}) status: ${aiBrief.review_status}.`,
+        actor,
+        created_at: now,
+      });
+    }
+    return saved;
+  },
+
   async listDossierReviewHistory(dossierId: string): Promise<DossierReviewHistoryEntry[]> {
     return getStorageRepository().listDossierReviewHistory(dossierId);
   },

@@ -13,6 +13,7 @@ import {
   TopicProfileError,
   resolveTopicProfile,
 } from './topicProfiles.js';
+import type { AiResearchBrief } from './researchAgent.js';
 
 export const DOSSIER_EXTRACTOR_VERSION = 'deterministic-abstract-extractor-v1';
 
@@ -252,6 +253,7 @@ export interface ResearchDossier {
   unsupported_claims: UnsupportedClaimFlag[];
   claim_validation_results: ClaimValidationResult[];
   traceability: DossierTraceabilitySummary;
+  ai_research_brief?: AiResearchBrief | null;
   review_history?: Array<{
     id: string;
     dossier_id: string;
