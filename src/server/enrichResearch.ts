@@ -1,6 +1,7 @@
 import { DEFAULT_CONTENT_ID, ResearchPaper, store } from './store.js';
 import {
   PUBLIC_HEADERS,
+  buildOpenAlexHeaders,
   cleanNullableText,
   fetchJsonWithTimeout,
   normalizeDoi,
@@ -98,7 +99,7 @@ async function getOpenAlexData(doi: string, logs: string[]): Promise<EnrichmentD
       publication_year?: number;
       primary_location?: { source?: { display_name?: string } | null } | null;
       doi?: string;
-    }>(url, { headers: PUBLIC_HEADERS }, 20000);
+    }>(url, { headers: buildOpenAlexHeaders() }, 20000);
 
     if (status !== 200 || !data) return null;
 

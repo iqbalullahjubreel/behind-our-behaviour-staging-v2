@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { getServerConfig } from './config.js';
+import {
+  buildSupabaseAuthHeaders,
+  formatSupabaseDiagnosticTag,
+  getServerConfig,
+} from './config.js';
 import {
   DossierReviewHistoryEntry,
   createHistoryId,
   getInMemoryStorageRepository,
   getStorageRepository,
 } from './repository.js';
-import { normalizeDoi, normalizeTitle } from './textUtils.js';
+import { normalizeDoi, normalizeTitle, redactSecret } from './textUtils.js';
 import type { DossierActor, DossierReviewStatus, ResearchDossier } from './dossier.js';
 import type { StoryProject } from './stories.js';
 
@@ -68,13 +72,11 @@ export function isSupabaseConfigured(): boolean {
 
 function supabaseHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const { supabaseSecretKey } = getServerConfig();
-  return {
-    apikey: supabaseSecretKey,
-    Authorization: `Bearer ${supabaseSecretKey}`,
+  return buildSupabaseAuthHeaders(supabaseSecretKey, {
     'Content-Type': 'application/json',
     Accept: 'application/json',
     ...extra,
-  };
+  });
 }
 
 async function supabaseRequest<T>(
@@ -84,18 +86,30 @@ async function supabaseRequest<T>(
   body?: unknown,
   extraHeaders?: Record<string, string>,
 ): Promise<T> {
-  const { supabaseUrl } = getServerConfig();
+  const { supabaseUrl, supabaseSecretKey } = getServerConfig();
   const qs = params ? `?${new URLSearchParams(params).toString()}` : '';
   const url = `${supabaseUrl}/rest/v1/${table}${qs}`;
-  const response = await fetch(url, {
-    method,
-    headers: supabaseHeaders(extraHeaders),
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method,
+      headers: supabaseHeaders(extraHeaders),
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error';
+    throw new Error(`Supabase request failed: ${redactSecret(msg, supabaseSecretKey)}`);
+  }
 
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(`Supabase request failed (${response.status}): ${text}`);
+    const safeBody = redactSecret(text, supabaseSecretKey).slice(0, 300);
+    const diag =
+      response.status === 401 || response.status === 403
+        ? ` ${formatSupabaseDiagnosticTag()}`
+        : '';
+    throw new Error(`Supabase request failed (${response.status}): ${safeBody}${diag}`);
   }
   return (text ? JSON.parse(text) : null) as T;
 }

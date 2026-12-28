@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { getServerConfig, getStagingEnvPresence, type StagingEnvPresence } from './config.js';
+import {
+  buildSupabaseAuthHeaders,
+  formatSupabaseDiagnosticTag,
+  getServerConfig,
+  getStagingEnvPresence,
+  getSupabaseConnectionDiagnostics,
+  type StagingEnvPresence,
+  type SupabaseConnectionDiagnostics,
+} from './config.js';
 import type { DossierActor, DossierReviewStatus, ResearchDossier } from './dossier.js';
 import { logEvent } from './logger.js';
 import {
@@ -119,6 +127,7 @@ export interface StorageVerificationReport {
     liveVerified: boolean;
     error: string | null;
     message: string;
+    diagnostics?: SupabaseConnectionDiagnostics;
   };
   media: {
     mode: MediaStorageMode;
@@ -691,13 +700,11 @@ export class SupabaseStorageRepository implements StorageRepository {
     try {
       response = await fetch(url, {
         method,
-        headers: {
-          apikey: cfg.supabaseSecretKey,
-          Authorization: `Bearer ${cfg.supabaseSecretKey}`,
+        headers: buildSupabaseAuthHeaders(cfg.supabaseSecretKey, {
           'Content-Type': 'application/json',
           Accept: 'application/json',
           ...extraHeaders,
-        },
+        }),
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(15_000),
       });
@@ -708,8 +715,12 @@ export class SupabaseStorageRepository implements StorageRepository {
 
     const text = await response.text();
     if (!response.ok) {
+      const diag =
+        response.status === 401 || response.status === 403
+          ? ` ${formatSupabaseDiagnosticTag()}`
+          : '';
       throw new Error(
-        `Supabase storage request failed (HTTP ${response.status}): ${scrubSecretFromError(text, cfg.supabaseSecretKey).slice(0, 240)}`,
+        `Supabase storage request failed (HTTP ${response.status}): ${scrubSecretFromError(text, cfg.supabaseSecretKey).slice(0, 240)}${diag}`,
       );
     }
     this.liveVerified = true;
@@ -1408,6 +1419,7 @@ export async function verifyStorageConnectivity(): Promise<StorageVerificationRe
   const checkedAt = new Date().toISOString();
 
   // 1. Database verification
+  const dbDiagnostics = getSupabaseConnectionDiagnostics();
   let database: StorageVerificationReport['database'];
   if (repo.mode !== 'supabase-postgres') {
     database = {
@@ -1419,6 +1431,7 @@ export async function verifyStorageConnectivity(): Promise<StorageVerificationRe
       error: null,
       message:
         'Running in non-durable in-memory mode. Staging Supabase database credentials are not active in the server environment.',
+      diagnostics: dbDiagnostics,
     };
   } else {
     const dbConfigured = Boolean(activeRepoOverride || cfg.supabaseConfigured);
@@ -1433,10 +1446,11 @@ export async function verifyStorageConnectivity(): Promise<StorageVerificationRe
         liveVerified: verified,
         error: null,
         message: 'Authenticated Supabase database read succeeded.',
+        diagnostics: dbDiagnostics,
       };
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeError = scrubSecretFromError(rawMsg, cfg.supabaseSecretKey).slice(0, 300);
+      const safeError = scrubSecretFromError(rawMsg, cfg.supabaseSecretKey).slice(0, 500);
       database = {
         mode: repo.mode,
         configured: dbConfigured,
@@ -1445,6 +1459,7 @@ export async function verifyStorageConnectivity(): Promise<StorageVerificationRe
         liveVerified: false,
         error: safeError,
         message: 'Supabase database connectivity verification failed.',
+        diagnostics: dbDiagnostics,
       };
     }
   }

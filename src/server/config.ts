@@ -331,3 +331,253 @@ export function getStagingEnvPresence(env: NodeJS.ProcessEnv = process.env): Sta
   };
 }
 
+export type SupabaseKeyKind =
+  | 'missing'
+  | 'sb_secret'
+  | 'sb_publishable'
+  | 'jwt_service_role'
+  | 'jwt_anon'
+  | 'jwt_authenticated'
+  | 'jwt_other'
+  | 'unknown';
+
+export type SupabaseAuthHeaderMode = 'none' | 'apikey_only' | 'apikey_and_bearer_jwt';
+
+export interface SupabaseKeyClassification {
+  keyKind: SupabaseKeyKind;
+  effectiveRoleClaim: string | null;
+  jwtProjectRef: string | null;
+  authHeaderMode: SupabaseAuthHeaderMode;
+}
+
+export interface SupabaseConnectionDiagnostics {
+  configured: boolean;
+  appEnv: AppEnv;
+  hostname: string | null;
+  projectRef: string | null;
+  declaredStagingProjectRef: string | null;
+  projectRefMatchesDeclared: boolean | null;
+  keyKind: SupabaseKeyKind;
+  effectiveRoleClaim: string | null;
+  jwtProjectRef: string | null;
+  jwtProjectRefMatchesUrl: boolean | null;
+  authHeaderMode: SupabaseAuthHeaderMode;
+  warnings: string[];
+}
+
+const SAFE_ROLE_CLAIM_PATTERN = /^[a-z0-9_]{1,40}$/;
+const SAFE_PROJECT_REF_PATTERN = /^[a-z0-9-]{1,64}$/;
+const JWT_SHAPE_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+/**
+ * Classifies a Supabase API key without ever returning, logging, or exposing
+ * the raw secret, substrings, or key length.
+ */
+export function classifySupabaseKey(rawKey: string | undefined): SupabaseKeyClassification {
+  const key = rawKey?.trim() || '';
+  if (!key) {
+    return {
+      keyKind: 'missing',
+      effectiveRoleClaim: null,
+      jwtProjectRef: null,
+      authHeaderMode: 'none',
+    };
+  }
+  if (key.startsWith('sb_secret_')) {
+    return {
+      keyKind: 'sb_secret',
+      effectiveRoleClaim: 'service_role',
+      jwtProjectRef: null,
+      authHeaderMode: 'apikey_only',
+    };
+  }
+  if (key.startsWith('sb_publishable_')) {
+    return {
+      keyKind: 'sb_publishable',
+      effectiveRoleClaim: 'publishable',
+      jwtProjectRef: null,
+      authHeaderMode: 'apikey_only',
+    };
+  }
+  if (JWT_SHAPE_PATTERN.test(key)) {
+    let role: string | null = null;
+    let ref: string | null = null;
+    try {
+      const payloadSegment = key.split('.')[1] || '';
+      const decoded = Buffer.from(payloadSegment, 'base64url').toString('utf8');
+      const parsed = JSON.parse(decoded) as Record<string, unknown>;
+      if (typeof parsed.role === 'string') {
+        const candidate = parsed.role.trim().toLowerCase();
+        if (SAFE_ROLE_CLAIM_PATTERN.test(candidate)) {
+          role = candidate;
+        }
+      }
+      if (typeof parsed.ref === 'string') {
+        const candidateRef = parsed.ref.trim().toLowerCase();
+        if (SAFE_PROJECT_REF_PATTERN.test(candidateRef)) {
+          ref = candidateRef;
+        }
+      }
+    } catch {
+      // Malformed JWT payload; keep safe null claims.
+    }
+
+    let keyKind: SupabaseKeyKind = 'jwt_other';
+    if (role === 'service_role') keyKind = 'jwt_service_role';
+    else if (role === 'anon') keyKind = 'jwt_anon';
+    else if (role === 'authenticated') keyKind = 'jwt_authenticated';
+
+    return {
+      keyKind,
+      effectiveRoleClaim: role,
+      jwtProjectRef: ref,
+      authHeaderMode: 'apikey_and_bearer_jwt',
+    };
+  }
+
+  return {
+    keyKind: 'unknown',
+    effectiveRoleClaim: null,
+    jwtProjectRef: null,
+    authHeaderMode: 'apikey_only',
+  };
+}
+
+/**
+ * Builds Supabase REST/Storage authentication headers safely:
+ * - Opaque keys (sb_secret_..., sb_publishable_..., non-JWT tokens) are sent
+ *   strictly in the `apikey` header (NOT in `Authorization: Bearer`), avoiding
+ *   PostgREST/gateway JWT parsing failures and 403 Permission Denied responses.
+ * - Legacy JWT keys (3-segment base64url JWTs) send both `apikey` and
+ *   `Authorization: Bearer <jwt>`.
+ */
+export function buildSupabaseAuthHeaders(
+  secretKey: string,
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  const key = secretKey.trim();
+  const classification = classifySupabaseKey(key);
+  const headers: Record<string, string> = {
+    apikey: key,
+    ...extra,
+  };
+  if (classification.authHeaderMode === 'apikey_and_bearer_jwt') {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  return headers;
+}
+
+/**
+ * Returns credential-free diagnostics identifying the target Supabase project
+ * host/ref, declared staging ref match, API key kind, effective role claim, and
+ * auth header mode. Never includes raw credentials, substrings, or key length.
+ */
+export function getSupabaseConnectionDiagnostics(
+  env: NodeJS.ProcessEnv = process.env,
+): SupabaseConnectionDiagnostics {
+  let appEnv: AppEnv = 'staging';
+  try {
+    appEnv = parseAppEnv(env.APP_ENV);
+  } catch {
+    appEnv = 'staging';
+  }
+
+  const rawUrl = env.SUPABASE_URL?.trim().replace(/\/+$/, '') || '';
+  const rawKey = env.SUPABASE_SECRET_KEY?.trim() || '';
+  const declaredStagingProjectRef =
+    env.STAGING_SUPABASE_PROJECT_REF?.trim().toLowerCase() || null;
+
+  let hostname: string | null = null;
+  let projectRef: string | null = null;
+  const warnings: string[] = [];
+
+  if (rawUrl) {
+    try {
+      const parsed = parseSupabaseUrl(rawUrl);
+      hostname = parsed.hostname;
+      projectRef = parsed.projectRef || null;
+    } catch {
+      warnings.push('SUPABASE_URL is not a valid HTTP(S) URL.');
+    }
+  }
+
+  const keyInfo = classifySupabaseKey(rawKey);
+
+  const projectRefMatchesDeclared =
+    projectRef && declaredStagingProjectRef
+      ? projectRef === declaredStagingProjectRef
+      : null;
+
+  const jwtProjectRefMatchesUrl =
+    projectRef && keyInfo.jwtProjectRef
+      ? projectRef === keyInfo.jwtProjectRef
+      : null;
+
+  if (rawKey && keyInfo.keyKind === 'sb_publishable') {
+    warnings.push(
+      'SUPABASE_SECRET_KEY uses a publishable key prefix (sb_publishable_) instead of a server secret key (sb_secret_ or legacy service_role JWT).',
+    );
+  } else if (
+    rawKey &&
+    (keyInfo.keyKind === 'jwt_anon' ||
+      keyInfo.keyKind === 'jwt_authenticated' ||
+      (keyInfo.keyKind === 'jwt_other' && keyInfo.effectiveRoleClaim !== 'service_role'))
+  ) {
+    warnings.push(
+      `SUPABASE_SECRET_KEY JWT role claim is "${keyInfo.effectiveRoleClaim ?? 'missing'}" instead of "service_role".`,
+    );
+  } else if (rawKey && keyInfo.keyKind === 'unknown') {
+    warnings.push(
+      'SUPABASE_SECRET_KEY format is unrecognized (expected sb_secret_... or a legacy service_role JWT).',
+    );
+  }
+
+  if (jwtProjectRefMatchesUrl === false) {
+    warnings.push(
+      `SUPABASE_SECRET_KEY JWT project ref "${keyInfo.jwtProjectRef}" does not match SUPABASE_URL project ref "${projectRef}".`,
+    );
+  }
+
+  if (projectRefMatchesDeclared === false) {
+    warnings.push(
+      `SUPABASE_URL project ref "${projectRef}" does not match STAGING_SUPABASE_PROJECT_REF "${declaredStagingProjectRef}".`,
+    );
+  }
+
+  return {
+    configured: Boolean(rawUrl && rawKey),
+    appEnv,
+    hostname,
+    projectRef,
+    declaredStagingProjectRef,
+    projectRefMatchesDeclared,
+    keyKind: keyInfo.keyKind,
+    effectiveRoleClaim: keyInfo.effectiveRoleClaim,
+    jwtProjectRef: keyInfo.jwtProjectRef,
+    jwtProjectRefMatchesUrl,
+    authHeaderMode: keyInfo.authHeaderMode,
+    warnings,
+  };
+}
+
+export function formatSupabaseDiagnosticTag(
+  diagnostics: SupabaseConnectionDiagnostics = getSupabaseConnectionDiagnostics(),
+): string {
+  const parts = [
+    `project=${diagnostics.projectRef ?? 'none'}`,
+    `host=${diagnostics.hostname ?? 'none'}`,
+    `keyKind=${diagnostics.keyKind}`,
+    `role=${diagnostics.effectiveRoleClaim ?? 'unknown'}`,
+    `auth=${diagnostics.authHeaderMode}`,
+  ];
+  if (diagnostics.jwtProjectRef) {
+    parts.push(`jwtRef=${diagnostics.jwtProjectRef}`);
+  }
+  if (diagnostics.jwtProjectRefMatchesUrl === false) {
+    parts.push('jwtRefMismatch=true');
+  }
+  if (diagnostics.projectRefMatchesDeclared === false) {
+    parts.push('stagingRefMismatch=true');
+  }
+  return `[${parts.join(' ')}]`;
+}

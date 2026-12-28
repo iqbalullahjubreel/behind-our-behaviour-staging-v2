@@ -1,6 +1,7 @@
 import { store } from './store.js';
 import {
   PUBLIC_HEADERS,
+  buildOpenAlexHeaders,
   cleanText,
   fetchJsonWithTimeout,
   isRelevantToTopic,
@@ -85,7 +86,7 @@ async function collectOpenAlex(
     const url = `https://api.openalex.org/works?${params.toString()}`;
     const { data } = await fetchJsonWithTimeout<{ results?: OpenAlexItem[] }>(
       url,
-      { headers: PUBLIC_HEADERS },
+      { headers: buildOpenAlexHeaders() },
       45000,
     );
 

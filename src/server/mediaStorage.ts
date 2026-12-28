@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { getServerConfig, validateStagingMediaBucketName } from './config.js';
+import {
+  buildSupabaseAuthHeaders,
+  getServerConfig,
+  validateStagingMediaBucketName,
+} from './config.js';
 
 export type MediaStorageMode = 'local-fs' | 'supabase-storage';
 
@@ -281,11 +285,7 @@ export class SupabaseMediaStorageProvider implements MediaStorageProvider {
   }
 
   private buildHeaders(extra?: Record<string, string>): Record<string, string> {
-    return {
-      apikey: this.secretKey,
-      Authorization: `Bearer ${this.secretKey}`,
-      ...extra,
-    };
+    return buildSupabaseAuthHeaders(this.secretKey, extra);
   }
 
   async putObject(

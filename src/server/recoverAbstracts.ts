@@ -1,6 +1,7 @@
 import { DEFAULT_CONTENT_ID, ResearchPaper, store } from './store.js';
 import {
   PUBLIC_HEADERS,
+  buildOpenAlexHeaders,
   cleanRecoveredAbstract,
   fetchJsonWithTimeout,
   normalizeDoi,
@@ -130,7 +131,7 @@ async function searchOpenAlex(paper: ResearchPaper, logs: string[]): Promise<Rec
       const url = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}`;
       const { data } = await fetchJsonWithTimeout<OpenAlexCandidate>(
         url,
-        { headers: PUBLIC_HEADERS },
+        { headers: buildOpenAlexHeaders() },
         25000,
       );
       if (data) candidates = [data];
@@ -141,7 +142,7 @@ async function searchOpenAlex(paper: ResearchPaper, logs: string[]): Promise<Rec
       });
       const { data } = await fetchJsonWithTimeout<{ results?: OpenAlexCandidate[] }>(
         `https://api.openalex.org/works?${params.toString()}`,
-        { headers: PUBLIC_HEADERS },
+        { headers: buildOpenAlexHeaders() },
         25000,
       );
       candidates = data?.results ?? [];

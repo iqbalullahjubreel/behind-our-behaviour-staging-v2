@@ -3,6 +3,25 @@ export const PUBLIC_HEADERS: Record<string, string> = {
   Accept: 'application/json',
 };
 
+export function redactSecret(text: string, secret?: string): string {
+  const trimmed = secret?.trim();
+  if (!trimmed || !text) return text;
+  return text.split(trimmed).join('[REDACTED]');
+}
+
+export function buildOpenAlexHeaders(
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const apiKey = env.OPENALEX_API_KEY?.trim();
+  if (!apiKey) {
+    return { ...PUBLIC_HEADERS };
+  }
+  return {
+    ...PUBLIC_HEADERS,
+    Authorization: `Bearer ${apiKey}`,
+  };
+}
+
 const NAMED_ENTITIES: Record<string, string> = {
   amp: '&',
   lt: '<',
@@ -135,7 +154,18 @@ export async function fetchJsonWithTimeout<T = unknown>(
     }
     const text = await response.text();
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${text.slice(0, 300)}`);
+      let safeText = text;
+      const headers = new Headers(init.headers);
+      const authHeader = headers.get('authorization');
+      if (authHeader) {
+        const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+        safeText = redactSecret(safeText, bearerToken);
+        safeText = redactSecret(safeText, authHeader);
+      }
+      if (url.includes('api.openalex.org')) {
+        safeText = redactSecret(safeText, process.env.OPENALEX_API_KEY);
+      }
+      throw new Error(`HTTP ${response.status}: ${safeText.slice(0, 300)}`);
     }
     return {
       status: response.status,
