@@ -371,22 +371,34 @@ describe('Supabase authentication headers & credential-free diagnostics', () => 
       return new Response('', { status: 201 });
     });
 
-    // 1. Opaque sb_secret_ key
+    // 1. Opaque sb_secret_ key (all requests: research_sources, research_papers, research_evaluations)
     configureStagingSupabase(FAKE_SB_SECRET);
     await store.saveSource(sampleSource);
-    expect(captured[0].url).toBe(
+    const opaqueSourceCall = captured.find((c) => c.url.includes('/research_sources'));
+    expect(opaqueSourceCall?.url).toBe(
       `${STAGING_URL}/rest/v1/research_sources?on_conflict=content_id%2Csource_provider%2Csource_url`,
     );
-    expect(captured[0].apikey).toBe(FAKE_SB_SECRET);
-    expect(captured[0].auth).toBeNull();
-    expect(captured[0].prefer).toBe('resolution=ignore-duplicates,return=minimal');
+    expect(opaqueSourceCall?.prefer).toBe('resolution=ignore-duplicates,return=minimal');
+    expect(captured.length).toBeGreaterThanOrEqual(3);
+    for (const call of captured) {
+      expect(call.apikey).toBe(FAKE_SB_SECRET);
+      expect(call.auth).toBeNull();
+    }
 
     // 2. Legacy service_role JWT
+    captured.length = 0;
     const serviceJwt = makeFakeJwt({ role: 'service_role', ref: STAGING_REF });
     configureStagingSupabase(serviceJwt);
     await store.saveSource(sampleSource);
-    expect(captured[1].apikey).toBe(serviceJwt);
-    expect(captured[1].auth).toBe(`Bearer ${serviceJwt}`);
+    const jwtSourceCall = captured.find((c) => c.url.includes('/research_sources'));
+    expect(jwtSourceCall?.url).toBe(
+      `${STAGING_URL}/rest/v1/research_sources?on_conflict=content_id%2Csource_provider%2Csource_url`,
+    );
+    expect(captured.length).toBeGreaterThanOrEqual(3);
+    for (const call of captured) {
+      expect(call.apikey).toBe(serviceJwt);
+      expect(call.auth).toBe(`Bearer ${serviceJwt}`);
+    }
   });
 
   it('SupabaseStorageRepository and SupabaseMediaStorageProvider omit Authorization Bearer for sb_secret_ keys', async () => {

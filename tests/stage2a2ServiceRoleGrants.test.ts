@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest';
 const MIGRATION_PATH = path.resolve(
   'supabase/migrations/202612280001_stage2a2_service_role_table_grants.sql',
 );
+const STAGE2A3_MIGRATION_PATH = path.resolve(
+  'supabase/migrations/202612280002_stage2a3_research_papers_sync_and_backfill.sql',
+);
 const CORE_MIGRATION_PATH = path.resolve(
   'supabase/migrations/202612220001_stage2a_durable_core.sql',
 );
@@ -175,8 +178,16 @@ describe('Stage 2A.2 least-privilege service_role table grants migration', () =>
     }
 
     const migrationSql = fs.readFileSync(MIGRATION_PATH, 'utf8');
-    const grants = parseExecutableGrants(migrationSql);
-    const grantedMap = new Map(grants.map((g) => [g.table, new Set(g.privileges)]));
+    const stage2a3Sql = fs.readFileSync(STAGE2A3_MIGRATION_PATH, 'utf8');
+    const grants = [...parseExecutableGrants(migrationSql), ...parseExecutableGrants(stage2a3Sql)];
+    const grantedMap = new Map<string, Set<string>>();
+    for (const g of grants) {
+      expect(g.grantee).toBe('service_role');
+      if (!grantedMap.has(g.table)) grantedMap.set(g.table, new Set());
+      for (const priv of g.privileges) {
+        grantedMap.get(g.table)!.add(priv);
+      }
+    }
 
     for (const [table, needed] of requiredByTable.entries()) {
       const granted = grantedMap.get(table);

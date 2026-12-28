@@ -22,6 +22,10 @@ These migrations define the durable Supabase/Postgres schema for **staging only*
    - Additive, least-privilege `service_role` table grants for every `public` table accessed directly via PostgREST (`store.ts` and `repository.ts`)
    - Grants nothing to `anon`, `authenticated`, or `public`; avoids `GRANT ALL` and `ON ALL TABLES`; preserves RLS and `SECURITY DEFINER` RPC restrictions
    - Leaves unused `story_reviews` ungranted until queried or written directly by application code
+5. `202612280002_stage2a3_research_papers_sync_and_backfill.sql`
+   - Additive least-privilege `INSERT` grant on `public.research_papers` for `service_role` only
+   - Idempotent backfill recovering existing `public.research_sources` rows into `public.research_papers` (normalized DOI primary, normalized title fallback) and pending `public.research_evaluations` rows without modifying or deleting any source records
+   - Preserves RLS and grants nothing to `anon`, `authenticated`, or `public`
 
 ## Safety rules
 

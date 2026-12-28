@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   buildSupabaseAuthHeaders,
   formatSupabaseDiagnosticTag,
@@ -10,7 +10,7 @@ import {
   getInMemoryStorageRepository,
   getStorageRepository,
 } from './repository.js';
-import { normalizeDoi, normalizeTitle, redactSecret } from './textUtils.js';
+import { cleanNullableText, normalizeDoi, normalizeTitle, redactSecret } from './textUtils.js';
 import type { DossierActor, DossierReviewStatus, ResearchDossier } from './dossier.js';
 import type { StoryProject } from './stories.js';
 
@@ -62,6 +62,235 @@ export interface ResearchEvaluation {
   screening_reason: string | null;
   evaluator_version: string | null;
   evaluated_at: string | null;
+}
+
+export interface SourceToPaperBackfillResult {
+  contentId: string | null;
+  sourcesScanned: number;
+  papersCreated: number;
+  papersUpdated: number;
+  papersMatched: number;
+  evaluationsEnsured: number;
+}
+
+/**
+ * Computes a deterministic, idempotent primary key for a research paper within
+ * a content item using normalized DOI (primary) or normalized title (fallback).
+ * Matches the SQL backfill in 202612280002_stage2a3_research_papers_sync_and_backfill.sql.
+ */
+export function buildCanonicalPaperId(
+  contentId: string,
+  title: string,
+  doi: string | null | undefined,
+): string {
+  const normDoi = normalizeDoi(doi);
+  if (normDoi) {
+    const hash = createHash('sha256')
+      .update(`doi:${contentId}:${normDoi}`, 'utf8')
+      .digest('hex')
+      .slice(0, 24);
+    return `paper-doi-${hash}`;
+  }
+  const normTitle = normalizeTitle(title);
+  const hash = createHash('sha256')
+    .update(`title:${contentId}:${normTitle || title.trim().toLowerCase()}`, 'utf8')
+    .digest('hex')
+    .slice(0, 24);
+  return `paper-title-${hash}`;
+}
+
+function extractSourceAbstract(
+  sourceMetadata: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!sourceMetadata || typeof sourceMetadata !== 'object') return null;
+  return typeof sourceMetadata.abstract === 'string'
+    ? cleanNullableText(sourceMetadata.abstract)
+    : null;
+}
+
+function findMatchingPaper(
+  papers: ResearchPaper[],
+  contentId: string,
+  title: string,
+  doi: string | null | undefined,
+): ResearchPaper | null {
+  const normDoi = normalizeDoi(doi);
+  if (normDoi) {
+    const byDoi = papers.find(
+      (p) => p.content_id === contentId && normalizeDoi(p.doi) === normDoi,
+    );
+    if (byDoi) return byDoi;
+  }
+
+  const normTitle = normalizeTitle(title);
+  if (!normTitle) return null;
+
+  return (
+    papers.find((p) => {
+      if (p.content_id !== contentId) return false;
+      // Do not merge two papers that carry different explicit DOIs.
+      if (normDoi && normalizeDoi(p.doi)) return false;
+      return normalizeTitle(p.title) === normTitle;
+    }) ?? null
+  );
+}
+
+function buildPaperInsertFromSource(
+  paperId: string,
+  record: Omit<ResearchSource, 'id' | 'created_at'>,
+): ResearchPaper {
+  const normDoi = normalizeDoi(record.doi);
+  return {
+    id: paperId,
+    content_id: record.content_id,
+    title: record.title,
+    doi: normDoi || null,
+    abstract: extractSourceAbstract(record.source_metadata),
+    authors: Array.isArray(record.authors) ? record.authors : [],
+    publication_year: record.publication_year ?? null,
+    publication_name: record.publication_name ?? null,
+    source_url: record.source_url || null,
+    metadata: {
+      ...(record.source_metadata && typeof record.source_metadata === 'object'
+        ? record.source_metadata
+        : {}),
+      provider: record.source_provider,
+      providers: [record.source_provider],
+    },
+  };
+}
+
+function buildMissingPaperUpdates(
+  existing: ResearchPaper,
+  record: Omit<ResearchSource, 'id' | 'created_at'>,
+): Partial<ResearchPaper> | null {
+  const updates: Partial<ResearchPaper> = {};
+  const incomingDoi = normalizeDoi(record.doi);
+  const incomingAbstract = extractSourceAbstract(record.source_metadata);
+
+  if (!normalizeDoi(existing.doi) && incomingDoi) {
+    updates.doi = incomingDoi;
+  }
+  if (!cleanNullableText(existing.abstract) && incomingAbstract) {
+    updates.abstract = incomingAbstract;
+  }
+  if (
+    (!Array.isArray(existing.authors) || existing.authors.length === 0) &&
+    Array.isArray(record.authors) &&
+    record.authors.length > 0
+  ) {
+    updates.authors = record.authors;
+  }
+  if (!existing.publication_year && record.publication_year) {
+    updates.publication_year = record.publication_year;
+  }
+  if (!existing.publication_name && record.publication_name) {
+    updates.publication_name = record.publication_name;
+  }
+  if (!existing.source_url && record.source_url) {
+    updates.source_url = record.source_url;
+  }
+
+  const currentMeta =
+    existing.metadata && typeof existing.metadata === 'object' && !Array.isArray(existing.metadata)
+      ? existing.metadata
+      : {};
+  const currentProviders = new Set<string>();
+  if (typeof currentMeta.provider === 'string' && currentMeta.provider.trim()) {
+    currentProviders.add(currentMeta.provider.trim());
+  }
+  if (Array.isArray(currentMeta.providers)) {
+    for (const p of currentMeta.providers) {
+      if (typeof p === 'string' && p.trim()) currentProviders.add(p.trim());
+    }
+  }
+  if (!currentProviders.has(record.source_provider)) {
+    currentProviders.add(record.source_provider);
+    updates.metadata = {
+      ...currentMeta,
+      provider:
+        typeof currentMeta.provider === 'string' && currentMeta.provider.trim()
+          ? currentMeta.provider
+          : record.source_provider,
+      providers: Array.from(currentProviders),
+    };
+  }
+
+  return Object.keys(updates).length > 0 ? updates : null;
+}
+
+function buildPendingEvaluation(paperId: string): ResearchEvaluation {
+  return {
+    paper_id: paperId,
+    screening_status: 'pending',
+    relevance_score: null,
+    screening_reason: null,
+    evaluator_version: null,
+    evaluated_at: null,
+  };
+}
+
+async function syncSourceToPaperInSupabase(
+  record: Omit<ResearchSource, 'id' | 'created_at'>,
+  existingPapersCache?: ResearchPaper[],
+): Promise<{
+  paperId: string;
+  created: boolean;
+  updated: boolean;
+}> {
+  const existingPapers =
+    existingPapersCache ??
+    (await supabaseRequest<ResearchPaper[]>('GET', 'research_papers', {
+      select:
+        'id,content_id,title,doi,abstract,authors,publication_year,publication_name,source_url,metadata',
+      content_id: `eq.${record.content_id}`,
+      order: 'title.asc',
+      limit: '1000',
+    })) ??
+    [];
+
+  const matched = findMatchingPaper(existingPapers, record.content_id, record.title, record.doi);
+  let paperId: string;
+  let created = false;
+  let updated = false;
+
+  if (matched) {
+    paperId = matched.id;
+    const updates = buildMissingPaperUpdates(matched, record);
+    if (updates) {
+      await supabaseRequest(
+        'PATCH',
+        'research_papers',
+        { id: `eq.${paperId}` },
+        updates,
+        { Prefer: 'return=minimal' },
+      );
+      Object.assign(matched, updates);
+      updated = true;
+    }
+  } else {
+    paperId = buildCanonicalPaperId(record.content_id, record.title, record.doi);
+    const paperRow = buildPaperInsertFromSource(paperId, record);
+    await supabaseRequest(
+      'POST',
+      'research_papers',
+      { on_conflict: 'id' },
+      paperRow,
+      { Prefer: 'resolution=ignore-duplicates,return=minimal' },
+    );
+    existingPapers.push(paperRow);
+    created = true;
+  }
+
+  await supabaseRequest(
+    'POST',
+    'research_evaluations',
+    { on_conflict: 'paper_id' },
+    buildPendingEvaluation(paperId),
+    { Prefer: 'resolution=ignore-duplicates,return=minimal' },
+  );
+
+  return { paperId, created, updated };
 }
 
 export const DEFAULT_CONTENT_ID = getServerConfig().defaultContentId;
@@ -311,77 +540,133 @@ export const store = {
         record,
         { Prefer: 'resolution=ignore-duplicates,return=minimal' },
       );
+      await syncSourceToPaperInSupabase(record);
       return true;
     }
 
-    const normalizedDoi = normalizeDoi(record.doi);
     const exists = mockSources.some(
       (s) =>
         s.content_id === record.content_id &&
-        ((normalizedDoi && normalizeDoi(s.doi) === normalizedDoi) ||
-          (s.source_provider === record.source_provider &&
-            s.source_url === record.source_url)),
+        s.source_provider === record.source_provider &&
+        s.source_url === record.source_url,
     );
-    if (exists) {
-      return false;
+
+    if (!exists) {
+      const source: ResearchSource = {
+        ...record,
+        id: randomUUID(),
+        created_at: new Date().toISOString(),
+      };
+      mockSources.push(source);
     }
 
-    const source: ResearchSource = {
-      ...record,
-      id: randomUUID(),
-      created_at: new Date().toISOString(),
+    // Mirror into mockPapers (idempotently by normalized DOI primary, normalized title fallback)
+    // so both Supabase and in-memory modes share the exact same deduplication contract.
+    const matched = findMatchingPaper(mockPapers, record.content_id, record.title, record.doi);
+    if (matched) {
+      const updates = buildMissingPaperUpdates(matched, record);
+      if (updates) {
+        Object.assign(matched, updates);
+      }
+      if (!mockEvaluations.has(matched.id)) {
+        mockEvaluations.set(matched.id, buildPendingEvaluation(matched.id));
+      }
+    } else {
+      const paperId = buildCanonicalPaperId(record.content_id, record.title, record.doi);
+      mockPapers.push(buildPaperInsertFromSource(paperId, record));
+      if (!mockEvaluations.has(paperId)) {
+        mockEvaluations.set(paperId, buildPendingEvaluation(paperId));
+      }
+    }
+
+    return !exists;
+  },
+
+  async backfillPapersFromSources(
+    contentId?: string,
+  ): Promise<SourceToPaperBackfillResult> {
+    const sources = await this.listSources(contentId);
+    let papersCreated = 0;
+    let papersUpdated = 0;
+    let papersMatched = 0;
+    let evaluationsEnsured = 0;
+
+    if (isSupabaseConfigured()) {
+      const papersByContentId = new Map<string, ResearchPaper[]>();
+      for (const source of sources) {
+        let existingPapers = papersByContentId.get(source.content_id);
+        if (!existingPapers) {
+          existingPapers =
+            (await supabaseRequest<ResearchPaper[]>('GET', 'research_papers', {
+              select:
+                'id,content_id,title,doi,abstract,authors,publication_year,publication_name,source_url,metadata',
+              content_id: `eq.${source.content_id}`,
+              order: 'title.asc',
+              limit: '1000',
+            })) ?? [];
+          papersByContentId.set(source.content_id, existingPapers);
+        }
+
+        const synced = await syncSourceToPaperInSupabase(source, existingPapers);
+        if (synced.created) {
+          papersCreated += 1;
+        } else {
+          papersMatched += 1;
+          if (synced.updated) papersUpdated += 1;
+        }
+        evaluationsEnsured += 1;
+      }
+
+      return {
+        contentId: contentId ?? null,
+        sourcesScanned: sources.length,
+        papersCreated,
+        papersUpdated,
+        papersMatched,
+        evaluationsEnsured,
+      };
+    }
+
+    for (const source of sources) {
+      const matched = findMatchingPaper(mockPapers, source.content_id, source.title, source.doi);
+      if (matched) {
+        papersMatched += 1;
+        const updates = buildMissingPaperUpdates(matched, source);
+        if (updates) {
+          Object.assign(matched, updates);
+          papersUpdated += 1;
+        }
+        if (!mockEvaluations.has(matched.id)) {
+          mockEvaluations.set(matched.id, buildPendingEvaluation(matched.id));
+          evaluationsEnsured += 1;
+        }
+      } else {
+        const paperId = buildCanonicalPaperId(source.content_id, source.title, source.doi);
+        mockPapers.push(buildPaperInsertFromSource(paperId, source));
+        papersCreated += 1;
+        if (!mockEvaluations.has(paperId)) {
+          mockEvaluations.set(paperId, buildPendingEvaluation(paperId));
+          evaluationsEnsured += 1;
+        }
+      }
+    }
+
+    return {
+      contentId: contentId ?? null,
+      sourcesScanned: sources.length,
+      papersCreated,
+      papersUpdated,
+      papersMatched,
+      evaluationsEnsured,
     };
-    mockSources.push(source);
-
-    // Mirror into mockPapers so the full Collect -> Enrich -> Recover -> Evaluate workflow works in-memory
-    const normalizedRecordTitle = normalizeTitle(record.title);
-    const paperExists = mockPapers.some(
-      (p) =>
-        p.content_id === record.content_id &&
-        ((normalizedDoi && normalizeDoi(p.doi) === normalizedDoi) ||
-          (Boolean(normalizedRecordTitle) &&
-            normalizeTitle(p.title) === normalizedRecordTitle)),
-    );
-
-    if (!paperExists) {
-      const abstractText =
-        typeof record.source_metadata?.abstract === 'string'
-          ? record.source_metadata.abstract
-          : null;
-      const paperId = randomUUID();
-      mockPapers.push({
-        id: paperId,
-        content_id: record.content_id,
-        title: record.title,
-        doi: record.doi,
-        abstract: abstractText,
-        authors: record.authors,
-        publication_year: record.publication_year,
-        publication_name: record.publication_name,
-        source_url: record.source_url,
-        metadata: {
-          provider: record.source_provider,
-          ...record.source_metadata,
-        },
-      });
-      mockEvaluations.set(paperId, {
-        paper_id: paperId,
-        screening_status: 'pending',
-        relevance_score: null,
-        screening_reason: null,
-        evaluator_version: null,
-        evaluated_at: null,
-      });
-    }
-
-    return true;
   },
 
   async listSources(contentId?: string): Promise<ResearchSource[]> {
     if (isSupabaseConfigured()) {
       const params: Record<string, string> = {
         select: '*',
-        limit: '200',
+        order: 'created_at.asc',
+        limit: '1000',
       };
       if (contentId) params.content_id = `eq.${contentId}`;
       return supabaseRequest<ResearchSource[]>('GET', 'research_sources', params);
