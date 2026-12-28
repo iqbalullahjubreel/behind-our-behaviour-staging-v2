@@ -226,6 +226,10 @@ export interface ResearchDossier {
   id: string;
   content_id: string;
   topic: string;
+  canonical_topic?: string;
+  queue_topic?: string;
+  topic_identity_source?: 'research_profile' | 'queue_topic';
+  topic_mismatch_detected?: boolean;
   topic_profile_id: string;
   topic_profile_display_name: string;
   extractor_version: string;
@@ -263,6 +267,130 @@ export interface ResearchDossier {
     actor: DossierActor;
     created_at: string;
   }>;
+}
+
+export interface TopicIdentityResolution {
+  canonicalTopic: string;
+  queueTopic: string;
+  profileId: string;
+  profileDisplayName: string;
+  source: 'research_profile' | 'queue_topic';
+  hasMismatch: boolean;
+  primarySearchTerms: string[];
+  relatedConceptKeys: string[];
+}
+
+const TOPIC_STOP_WORDS = new Set([
+  'about',
+  'from',
+  'into',
+  'more',
+  'most',
+  'people',
+  'that',
+  'their',
+  'them',
+  'they',
+  'things',
+  'this',
+  'what',
+  'when',
+  'where',
+  'which',
+  'with',
+  'your',
+]);
+
+function extractTopicTokens(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/[\s-]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 4 && !TOPIC_STOP_WORDS.has(t));
+}
+
+/**
+ * Returns true when a queue title and canonical research profile topic share no
+ * meaningful lexical overlap (e.g. "Why Most Men Are Poor." vs. "Procrastination").
+ */
+export function detectTopicIdentityMismatch(
+  queueTopic: string,
+  canonicalTopic: string,
+  primarySearchTerms: string[] = [],
+): boolean {
+  const cleanQueue = queueTopic.trim().toLowerCase();
+  const cleanCanonical = canonicalTopic.trim().toLowerCase();
+  if (!cleanQueue || !cleanCanonical) return false;
+  if (cleanQueue === cleanCanonical) return false;
+  if (cleanQueue.includes(cleanCanonical) || cleanCanonical.includes(cleanQueue)) return false;
+
+  for (const term of primarySearchTerms) {
+    const cleanTerm = term.trim().toLowerCase();
+    if (cleanTerm.length >= 4 && cleanQueue.includes(cleanTerm)) {
+      return false;
+    }
+  }
+
+  const queueTokens = extractTopicTokens(cleanQueue);
+  const canonicalTokens = extractTopicTokens(cleanCanonical);
+  if (queueTokens.length === 0 || canonicalTokens.length === 0) return false;
+
+  for (const qt of queueTokens) {
+    for (const ct of canonicalTokens) {
+      if (qt === ct || (qt.length >= 5 && ct.startsWith(qt.slice(0, 5))) || (ct.length >= 5 && qt.startsWith(ct.slice(0, 5)))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Resolves the authoritative research topic identity for both legacy and new dossiers.
+ * The active research profile takes precedence over a stale queue label while preserving
+ * the original queue title for auditability.
+ */
+export function resolveCanonicalResearchTopic(dossier: ResearchDossier): TopicIdentityResolution {
+  const queueTopic = (dossier.queue_topic?.trim() || dossier.topic?.trim() || '').trim();
+  const explicitProfileDisplay = dossier.topic_profile_display_name?.trim() || '';
+  const explicitCanonical = dossier.canonical_topic?.trim() || '';
+
+  let profile: TopicEvaluationProfile | null = null;
+  if (dossier.topic_profile_id?.trim()) {
+    try {
+      profile = resolveTopicProfile(dossier.topic_profile_id.trim());
+    } catch {
+      profile = null;
+    }
+  }
+
+  const profileDisplayName = explicitProfileDisplay || profile?.displayName || '';
+  const hasAuthoritativeProfileTopic = Boolean(explicitCanonical || profileDisplayName);
+  const canonicalTopic =
+    explicitCanonical || profileDisplayName || queueTopic || 'Research Topic';
+  const source: 'research_profile' | 'queue_topic' = hasAuthoritativeProfileTopic
+    ? 'research_profile'
+    : 'queue_topic';
+  const primarySearchTerms = profile?.primarySearchTerms ?? [];
+  const relatedConceptKeys = profile ? Object.keys(profile.relatedPsychologicalConcepts) : [];
+
+  const hasMismatch = detectTopicIdentityMismatch(
+    queueTopic,
+    canonicalTopic,
+    primarySearchTerms,
+  );
+
+  return {
+    canonicalTopic,
+    queueTopic,
+    profileId: dossier.topic_profile_id || profile?.id || DEFAULT_TOPIC_PROFILE_ID,
+    profileDisplayName: profileDisplayName || canonicalTopic,
+    source,
+    hasMismatch,
+    primarySearchTerms,
+    relatedConceptKeys,
+  };
 }
 
 export class DossierError extends Error {
@@ -1178,11 +1306,20 @@ export async function generateResearchDossier(
     .filter((f) => f.verification_status === 'verified_source_excerpt')
     .every((f) => f.supporting_paper_ids.length > 0 && f.reference_ids.length > 0);
 
+  const topicMismatchDetected = detectTopicIdentityMismatch(
+    topicRecord.topic,
+    profile.displayName,
+    profile.primarySearchTerms,
+  );
   const now = new Date().toISOString();
   const dossier: ResearchDossier = {
     id: randomUUID(),
     content_id: topicRecord.id,
-    topic: topicRecord.topic,
+    topic: profile.displayName,
+    canonical_topic: profile.displayName,
+    queue_topic: topicRecord.topic,
+    topic_identity_source: 'research_profile',
+    topic_mismatch_detected: topicMismatchDetected,
     topic_profile_id: profile.id,
     topic_profile_display_name: profile.displayName,
     extractor_version: DOSSIER_EXTRACTOR_VERSION,

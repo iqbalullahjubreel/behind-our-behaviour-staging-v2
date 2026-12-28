@@ -203,6 +203,13 @@ export interface AiResearchBrief {
   dossier_id: string;
   content_id: string;
   topic: string;
+  canonical_topic?: string;
+  topic_profile_id?: string;
+  topic_profile_display_name?: string;
+  queue_topic_at_analysis?: string;
+  topic_identity_source?: 'research_profile' | 'queue_topic';
+  topic_identity_mismatch?: boolean;
+  topic_identity_warning?: string | null;
   agent_version: string;
   provider: string;
   model: string;
@@ -332,6 +339,10 @@ export interface ResearchDossier {
   id: string;
   content_id: string;
   topic: string;
+  canonical_topic?: string;
+  queue_topic?: string;
+  topic_identity_source?: 'research_profile' | 'queue_topic';
+  topic_mismatch_detected?: boolean;
   topic_profile_id: string;
   topic_profile_display_name: string;
   extractor_version: string;
@@ -722,10 +733,13 @@ export function DossierPanel({
               <ReviewStatusBadge status={activeDossier.review_status} />
               <EvidenceQualityBadge rating={activeDossier.evidence_quality_rating} />
               <span className="text-xs text-stone-600">
-                Profile:{' '}
-                <strong className="text-stone-800">
-                  {activeDossier.topic_profile_display_name}
-                </strong>
+                Canonical Topic:{' '}
+                <strong className="text-stone-900">
+                  {activeDossier.canonical_topic || activeDossier.topic_profile_display_name}
+                </strong>{' '}
+                <span className="font-mono text-[10px] text-stone-500">
+                  ({activeDossier.topic_profile_id})
+                </span>
               </span>
               <span className="font-mono text-[10px] text-stone-500">
                 {activeDossier.extractor_version}
@@ -742,6 +756,31 @@ export function DossierPanel({
               )}
             </div>
           </div>
+
+          {/* Preserved Queue Title Mismatch Notice */}
+          {(() => {
+            const canonicalLabel =
+              activeDossier.canonical_topic || activeDossier.topic_profile_display_name;
+            const queueLabel = activeDossier.queue_topic || activeDossier.topic;
+            const showNotice =
+              Boolean(activeDossier.topic_mismatch_detected) ||
+              Boolean(activeDossier.ai_research_brief?.topic_identity_mismatch) ||
+              (queueLabel.trim().toLowerCase() !== canonicalLabel.trim().toLowerCase() &&
+                !queueLabel.toLowerCase().includes(canonicalLabel.toLowerCase()));
+            if (!showNotice) return null;
+            return (
+              <div className="flex items-start gap-2 rounded-md border border-blue-200 bg-blue-50/80 px-3 py-2 text-xs text-blue-950">
+                <HelpCircle className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
+                <div>
+                  <span className="font-semibold">Topic Identity Audit Note: </span>
+                  Canonical research topic is <strong>{canonicalLabel}</strong> (profile:{' '}
+                  <span className="font-mono text-[11px]">{activeDossier.topic_profile_id}</span>).
+                  The preserved historical queue record label is “{queueLabel}”. AI relevance
+                  checks evaluate papers strictly against <strong>{canonicalLabel}</strong>.
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Summary Metrics */}
           <div className="grid grid-cols-3 gap-2 sm:grid-cols-5 lg:grid-cols-9">
@@ -1593,6 +1632,17 @@ function AiResearchBriefView({
           )}
         </div>
       </div>
+
+      {/* Topic Identity Audit Note inside AI Brief */}
+      {brief.topic_identity_warning && (
+        <div className="flex items-start gap-2 rounded-md border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-950">
+          <HelpCircle className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
+          <div>
+            <span className="font-semibold">Canonical Topic Evaluated: </span>
+            <strong>{brief.canonical_topic || brief.topic}</strong>. {brief.topic_identity_warning}
+          </div>
+        </div>
+      )}
 
       {/* Corpus Quality Warning Banner */}
       {brief.corpus_assessment.warnings.length > 0 && (

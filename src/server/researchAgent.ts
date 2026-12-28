@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { DossierActor, DossierReference, ResearchDossier } from './dossier.js';
+import {
+  resolveCanonicalResearchTopic,
+  type DossierActor,
+  type DossierReference,
+  type ResearchDossier,
+  type TopicIdentityResolution,
+} from './dossier.js';
 import {
   GEMINI_DEFAULT_TEMPERATURE,
   GEMINI_DEFAULT_TIMEOUT_MS,
@@ -148,6 +154,13 @@ export interface AiResearchBrief {
   dossier_id: string;
   content_id: string;
   topic: string;
+  canonical_topic?: string;
+  topic_profile_id?: string;
+  topic_profile_display_name?: string;
+  queue_topic_at_analysis?: string;
+  topic_identity_source?: 'research_profile' | 'queue_topic';
+  topic_identity_mismatch?: boolean;
+  topic_identity_warning?: string | null;
   agent_version: string;
   provider: 'google-gemini-native-rest';
   model: string;
@@ -467,7 +480,7 @@ function parseSynthesisPayload(raw: unknown): Record<string, unknown> {
 }
 
 function buildAppraisalPrompt(
-  topic: string,
+  topicIdentity: TopicIdentityResolution,
   batch: Array<{ ref: DossierReference; abstract: string | null }>,
 ): string {
   const papersPayload = batch.map(({ ref, abstract }) => ({
@@ -485,11 +498,24 @@ function buildAppraisalPrompt(
 
   return JSON.stringify(
     {
-      task: 'Appraise each academic source against the exact target topic using ONLY the provided title and abstract text.',
-      target_topic: topic,
+      task: 'Appraise each academic source against the authoritative canonical research topic and active research profile using ONLY the provided title and abstract text.',
+      target_topic: topicIdentity.canonicalTopic,
+      research_profile: {
+        id: topicIdentity.profileId,
+        display_name: topicIdentity.profileDisplayName,
+        primary_terms: topicIdentity.primarySearchTerms,
+        related_concepts: topicIdentity.relatedConceptKeys,
+      },
+      ...(topicIdentity.hasMismatch
+        ? {
+            historical_queue_title_do_not_use_for_relevance: topicIdentity.queueTopic,
+            topic_identity_note:
+              'The historical queue title differs from the active research profile. Judge semantic relevance STRICTLY against target_topic and research_profile — NEVER against historical_queue_title_do_not_use_for_relevance.',
+          }
+        : {}),
       strict_rules: [
         'Use ONLY the exact reference_id values provided in papers[].',
-        'Judge semantic relevance to target_topic strictly. If a paper studies a different subject (e.g., procrastination when target_topic is about poverty), mark relevance_verdict as "off_topic" and give a low relevance_score (0-35).',
+        'Judge semantic relevance strictly against target_topic and research_profile. Do NOT weaken relevance standards: if a paper studies a genuinely unrelated subject with no meaningful link to target_topic/research_profile, mark relevance_verdict as "off_topic" and give a low relevance_score (0-35).',
         'If has_abstract is false, set evidence_strength to "title_only", keep key_findings empty [], set research_design and population to "Not stated (title only)", and keep confidence <= 0.4.',
         'Never invent findings, sample sizes, authors, statistics, or full-text claims.',
         'Distinguish clearly when details are not stated in the abstract.',
@@ -503,6 +529,7 @@ function buildAppraisalPrompt(
 
 function buildSynthesisPrompt(
   dossier: ResearchDossier,
+  topicIdentity: TopicIdentityResolution,
   appraisals: AiPaperAppraisal[],
   corpusAssessment: AiCorpusQualityAssessment,
 ): string {
@@ -525,8 +552,19 @@ function buildSynthesisPrompt(
   return JSON.stringify(
     {
       task: 'Synthesize a cited, honest Research Intelligence Brief from the per-paper appraisals below.',
-      target_topic: dossier.topic,
+      target_topic: topicIdentity.canonicalTopic,
+      research_profile: {
+        id: topicIdentity.profileId,
+        display_name: topicIdentity.profileDisplayName,
+      },
       deterministic_profile_used: dossier.topic_profile_display_name,
+      ...(topicIdentity.hasMismatch
+        ? {
+            historical_queue_title_do_not_use_for_relevance: topicIdentity.queueTopic,
+            topic_identity_note:
+              'Synthesize STRICTLY around target_topic and research_profile. Note the stale queue label only if relevant for audit transparency; do NOT claim the corpus is mismatched solely because historical_queue_title_do_not_use_for_relevance differs.',
+          }
+        : {}),
       corpus_status: {
         status: corpusAssessment.status,
         total_papers: corpusAssessment.total_papers,
@@ -939,6 +977,11 @@ export async function generateAiResearchBrief(
     );
   }
 
+  const topicIdentity = resolveCanonicalResearchTopic(dossier);
+  const topicIdentityWarning = topicIdentity.hasMismatch
+    ? `Historical queue label ("${topicIdentity.queueTopic}") differs from the active research profile ("${topicIdentity.canonicalTopic}"). Analysis evaluated relevance strictly against "${topicIdentity.canonicalTopic}" without altering historical queue or dossier records.`
+    : null;
+
   const papers = options.papers ?? (await store.listPapers(dossier.content_id));
   const paperById = new Map<string, ResearchPaper>();
   for (const paper of papers) {
@@ -1009,7 +1052,7 @@ export async function generateAiResearchBrief(
         maxRetries: options.maxRetries,
         systemInstruction:
           'You are a careful academic research appraiser for Behind Our Behaviour. Analyse ONLY titles and abstracts. Never claim full-text verification. Return strict JSON matching the schema.',
-        prompt: buildAppraisalPrompt(dossier.topic, batch),
+        prompt: buildAppraisalPrompt(topicIdentity, batch),
         responseSchema: APPRAISAL_BATCH_SCHEMA,
         validate: parseAppraisalBatchPayload,
       });
@@ -1122,7 +1165,7 @@ export async function generateAiResearchBrief(
       maxRetries: options.maxRetries,
       systemInstruction:
         'You are the senior research intelligence strategist for Behind Our Behaviour. Synthesize academic abstracts accurately, distinguish facts from interpretations and hypotheses, cite ONLY provided reference_id values, and never fabricate studies or claim full-text verification.',
-      prompt: buildSynthesisPrompt(dossier, paper_appraisals, corpus_assessment),
+      prompt: buildSynthesisPrompt(dossier, topicIdentity, paper_appraisals, corpus_assessment),
       responseSchema: SYNTHESIS_SCHEMA,
       validate: parseSynthesisPayload,
     });
@@ -1159,7 +1202,14 @@ export async function generateAiResearchBrief(
     id: `aibrief-${randomUUID().slice(0, 12)}`,
     dossier_id: dossier.id,
     content_id: dossier.content_id,
-    topic: dossier.topic,
+    topic: topicIdentity.canonicalTopic,
+    canonical_topic: topicIdentity.canonicalTopic,
+    topic_profile_id: topicIdentity.profileId,
+    topic_profile_display_name: topicIdentity.profileDisplayName,
+    queue_topic_at_analysis: topicIdentity.queueTopic,
+    topic_identity_source: topicIdentity.source,
+    topic_identity_mismatch: topicIdentity.hasMismatch,
+    topic_identity_warning: topicIdentityWarning,
     agent_version: RESEARCH_AGENT_VERSION,
     provider: 'google-gemini-native-rest',
     model: resolvedModel,

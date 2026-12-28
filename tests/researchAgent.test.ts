@@ -3,7 +3,12 @@ import {
   InMemoryStorageRepository,
   setStorageRepositoryForTests,
 } from '../src/server/repository.js';
-import type { ResearchDossier } from '../src/server/dossier.js';
+import {
+  detectTopicIdentityMismatch,
+  generateResearchDossier,
+  resolveCanonicalResearchTopic,
+  type ResearchDossier,
+} from '../src/server/dossier.js';
 import {
   GEMINI_DEFAULT_TEMPERATURE,
   GEMINI_NATIVE_DEFAULT_MODEL,
@@ -631,5 +636,193 @@ describe('AI Research Intelligence Agent', () => {
     expect(reviewed.ai_research_brief?.review_status).toBe('reviewed');
     expect(reviewed.ai_research_brief?.reviewed_by?.userId).toBe('reviewer-1');
     expect(reviewed.review_status).toBe('draft'); // deterministic review status unchanged
+  });
+
+  it('uses canonical Procrastination topic for 38 procrastination papers even when legacy queue title is stale', async () => {
+    // Mirrors legacy staging dossier 4b8fe0c9: stale queue title "Why Most Men Are Poor.", no canonical_topic field
+    const legacyDossier = makeDossier(38, [], 'Why Most Men Are Poor.');
+    expect(legacyDossier.canonical_topic).toBeUndefined();
+
+    const resolved = resolveCanonicalResearchTopic(legacyDossier);
+    expect(resolved.canonicalTopic).toBe('Procrastination');
+    expect(resolved.queueTopic).toBe('Why Most Men Are Poor.');
+    expect(resolved.profileId).toBe('procrastination');
+    expect(resolved.source).toBe('research_profile');
+    expect(resolved.hasMismatch).toBe(true);
+    expect(detectTopicIdentityMismatch('Academic Procrastination Habits', 'Procrastination', ['procrastinat'])).toBe(false);
+
+    const papers = legacyDossier.references.map((r, i) =>
+      makePaper(
+        i + 1,
+        legacyDossier.content_id,
+        `Study ${i + 1} investigates academic procrastination, task aversiveness, and emotion regulation.`,
+      ),
+    );
+
+    const capturedPrompts: Array<Record<string, unknown>> = [];
+    const brief = await generateAiResearchBrief(legacyDossier, {
+      papers,
+      batchSize: 9,
+      env: { GEMINI_API_KEY: 'AIzaMockKey1234567890' },
+      generateJsonImpl: (async (req: any) => {
+        const promptObj = JSON.parse(req.prompt);
+        capturedPrompts.push(promptObj);
+        if (Array.isArray(promptObj.papers)) {
+          // Strict check: prompt evaluates against canonical target_topic "Procrastination", never stale queue label
+          const targetTopic = String(promptObj.target_topic);
+          const isProcrastinationTopic = /procrastinat/i.test(targetTopic);
+          return {
+            data: promptObj.papers.map((p: any) => ({
+              reference_id: p.reference_id,
+              relevance_score: isProcrastinationTopic ? 90 : 10,
+              relevance_verdict: isProcrastinationTopic ? 'relevant' : 'off_topic',
+              relevance_rationale: isProcrastinationTopic
+                ? 'Directly examines procrastination and emotion regulation.'
+                : 'Off topic.',
+              research_design: 'Survey',
+              population: 'Students',
+              key_findings: ['Task aversiveness correlated with procrastination.'],
+              evidence_strength: 'moderate_abstract',
+              limitations: ['Cross-sectional design'],
+              mechanisms: ['Mood repair'],
+              confidence: 0.85,
+            })),
+            model: 'gemini-3.5-flash-lite',
+            modelVersion: 'gemini-3.5-flash-lite',
+            finishReason: 'STOP',
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+            latencyMs: 100,
+            attempts: 1,
+          };
+        }
+        return {
+          data: {
+            executive_summary: 'The 38 procrastination abstracts consistently link emotion regulation and task aversiveness to delay.',
+            supported_findings: [
+              { statement: 'Task aversiveness is linked to procrastination.', reference_ids: ['R1', 'R2'], confidence: 0.85, caveat: 'Abstract only.' },
+            ],
+            interpretations: [],
+            mechanisms_and_patterns: [],
+            agreements: [],
+            contradictions: [],
+            research_gaps: [],
+            story_angles: [],
+          },
+          model: 'gemini-3.5-flash-lite',
+          modelVersion: 'gemini-3.5-flash-lite',
+          finishReason: 'STOP',
+          usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+          latencyMs: 100,
+          attempts: 1,
+        };
+      }) as any,
+    });
+
+    // Verify all appraisal prompts and synthesis prompt received canonical topic "Procrastination"
+    expect(capturedPrompts.length).toBe(6); // ceil(38/9)=5 batches + 1 synthesis
+    for (const p of capturedPrompts) {
+      expect(p.target_topic).toBe('Procrastination');
+      expect(p.historical_queue_title_do_not_use_for_relevance).toBe('Why Most Men Are Poor.');
+    }
+
+    // All 38 procrastination papers are accurately aligned, NOT flagged off-topic
+    expect(brief.topic).toBe('Procrastination');
+    expect(brief.canonical_topic).toBe('Procrastination');
+    expect(brief.queue_topic_at_analysis).toBe('Why Most Men Are Poor.');
+    expect(brief.topic_identity_mismatch).toBe(true);
+    expect(brief.topic_identity_warning).toContain('Why Most Men Are Poor.');
+    expect(brief.corpus_assessment.total_papers).toBe(38);
+    expect(brief.corpus_assessment.relevant_count).toBe(38);
+    expect(brief.corpus_assessment.off_topic_count).toBe(0);
+    expect(brief.corpus_assessment.status).toBe('aligned');
+    expect(brief.validation_status).toBe('validated');
+
+    // Original historical dossier record field is NOT overwritten
+    expect(legacyDossier.topic).toBe('Why Most Men Are Poor.');
+  });
+
+  it('still strictly flags genuinely unrelated papers as off_topic under canonical Procrastination topic', async () => {
+    const dossier = makeDossier(4, [], 'Procrastination');
+    const unrelatedPapers = dossier.references.map((r, i) =>
+      makePaper(i + 1, dossier.content_id, `Macroeconomic fiscal policy and sovereign debt yields study ${i + 1}.`),
+    );
+
+    const brief = await generateAiResearchBrief(dossier, {
+      papers: unrelatedPapers,
+      env: { GEMINI_API_KEY: 'AIzaMockKey1234567890' },
+      generateJsonImpl: (async (req: any) => {
+        const promptObj = JSON.parse(req.prompt);
+        if (Array.isArray(promptObj.papers)) {
+          return {
+            data: promptObj.papers.map((p: any) => ({
+              reference_id: p.reference_id,
+              relevance_score: 5,
+              relevance_verdict: 'off_topic',
+              relevance_rationale: 'Macroeconomics paper unrelated to procrastination.',
+              research_design: 'Econometric analysis',
+              population: 'National economies',
+              key_findings: [],
+              evidence_strength: 'weak',
+              limitations: ['Off-topic'],
+              mechanisms: [],
+              confidence: 0.9,
+            })),
+            model: 'gemini-3.5-flash-lite',
+            modelVersion: 'gemini-3.5-flash-lite',
+            finishReason: 'STOP',
+            usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 25, totalTokenCount: 75 },
+            latencyMs: 80,
+            attempts: 1,
+          };
+        }
+        return {
+          data: {
+            executive_summary: 'Corpus is unrelated to Procrastination.',
+            supported_findings: [],
+            interpretations: [],
+            mechanisms_and_patterns: [],
+            agreements: [],
+            contradictions: [],
+            research_gaps: [
+              { gap: 'Missing procrastination literature', why_it_matters: 'Papers cover fiscal policy.', severity: 'high', reference_ids: ['R1'] },
+            ],
+            story_angles: [],
+          },
+          model: 'gemini-3.5-flash-lite',
+          modelVersion: 'gemini-3.5-flash-lite',
+          finishReason: 'STOP',
+          usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 25, totalTokenCount: 75 },
+          latencyMs: 80,
+          attempts: 1,
+        };
+      }) as any,
+    });
+
+    expect(brief.canonical_topic).toBe('Procrastination');
+    expect(brief.topic_identity_mismatch).toBe(false);
+    expect(brief.corpus_assessment.status).toBe('mismatched');
+    expect(brief.corpus_assessment.off_topic_count).toBe(4);
+    expect(brief.validation_status).toBe('flagged_weak_corpus');
+  });
+
+  it('populates explicit canonical_topic and preserved queue_topic on future dossiers', async () => {
+    const queueItem = await store.createQueueTopic('Why Most Men Are Poor.', 'procrastination');
+    const dossier = await generateResearchDossier({
+      contentId: queueItem.id,
+      profileId: 'procrastination',
+      actor: { userId: 'editor-1', role: 'EDITOR' },
+    });
+
+    expect(dossier.topic).toBe('Procrastination');
+    expect(dossier.canonical_topic).toBe('Procrastination');
+    expect(dossier.queue_topic).toBe('Why Most Men Are Poor.');
+    expect(dossier.topic_profile_id).toBe('procrastination');
+    expect(dossier.topic_profile_display_name).toBe('Procrastination');
+    expect(dossier.topic_identity_source).toBe('research_profile');
+    expect(dossier.topic_mismatch_detected).toBe(true);
+
+    // Queue record itself remains preserved verbatim
+    const savedQueueTopic = await store.getNextTopic(queueItem.id);
+    expect(savedQueueTopic?.topic).toBe('Why Most Men Are Poor.');
   });
 });
