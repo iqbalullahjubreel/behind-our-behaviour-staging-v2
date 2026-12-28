@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookMarked,
   CheckCircle2,
+  Clapperboard,
   ClipboardList,
   ExternalLink,
   FileText,
@@ -387,18 +388,22 @@ interface DossierPanelProps {
   contentId: string;
   profileId: string;
   canWrite: boolean;
+  canCreateStory?: boolean;
   apiFetch: (input: string, init?: RequestInit) => Promise<Response>;
   onNotice: (message: string, tone?: 'success' | 'warning') => void;
   onError: (message: string) => void;
+  onStoryCreated?: (story: { id: string; title: string }) => void;
 }
 
 export function DossierPanel({
   contentId,
   profileId,
   canWrite,
+  canCreateStory = false,
   apiFetch,
   onNotice,
   onError,
+  onStoryCreated,
 }: DossierPanelProps) {
   const [dossiers, setDossiers] = useState<ResearchDossier[]>([]);
   const [selectedDossierId, setSelectedDossierId] = useState<string>('');
@@ -411,6 +416,10 @@ export function DossierPanel({
   const [highlightedRefId, setHighlightedRefId] = useState<string | null>(null);
   const [reviewNotesDraft, setReviewNotesDraft] = useState('');
   const [aiReviewNotesDraft, setAiReviewNotesDraft] = useState('');
+  const [previewAngleId, setPreviewAngleId] = useState<string | null>(null);
+  const [acknowledgeDraftBrief, setAcknowledgeDraftBrief] = useState(false);
+  const [creatingStory, setCreatingStory] = useState(false);
+  const [createStoryError, setCreateStoryError] = useState<string | null>(null);
 
   const loadDossiers = useCallback(
     async (preferredId?: string) => {
@@ -592,6 +601,67 @@ export function DossierPanel({
       onError(err instanceof Error ? err.message : 'Failed to update AI brief review status.');
     } finally {
       setSavingAiReview(false);
+    }
+  }
+
+  function openStoryPreview(angleId: string) {
+    setPreviewAngleId(angleId);
+    setAcknowledgeDraftBrief(false);
+    setCreateStoryError(null);
+  }
+
+  function closeStoryPreview() {
+    if (creatingStory) return;
+    setPreviewAngleId(null);
+    setAcknowledgeDraftBrief(false);
+    setCreateStoryError(null);
+  }
+
+  async function handleCreateStoryDraft() {
+    if (!activeDossier?.ai_research_brief || !previewAngleId || !canCreateStory || creatingStory) {
+      return;
+    }
+    const brief = activeDossier.ai_research_brief;
+    if (brief.review_status === 'draft' && !acknowledgeDraftBrief) {
+      setCreateStoryError(
+        'Please explicitly acknowledge that this AI Research Brief is still in draft (unreviewed) status before creating the story draft.',
+      );
+      return;
+    }
+    setCreatingStory(true);
+    setCreateStoryError(null);
+    try {
+      const res = await apiFetch('/api/stories/from-research', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dossierId: activeDossier.id,
+          angleId: previewAngleId,
+          acknowledgeDraftBrief: brief.review_status === 'draft' ? acknowledgeDraftBrief : false,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to create story draft from research angle.');
+      }
+      const createdId = typeof data.id === 'string' ? data.id : '';
+      const createdTitle = typeof data.title === 'string' ? data.title : 'Story Draft';
+      setPreviewAngleId(null);
+      setAcknowledgeDraftBrief(false);
+      setCreateStoryError(null);
+      onNotice(
+        `Created Story Studio draft "${createdTitle}" (inspired_by_real_events, draft) from AI brief ${brief.id.slice(0, 8)} (${brief.review_status}).`,
+        brief.review_status === 'draft' ? 'warning' : 'success',
+      );
+      if (onStoryCreated && createdId) {
+        onStoryCreated({ id: createdId, title: createdTitle });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to create story draft.';
+      setCreateStoryError(msg);
+      onError(msg);
+    } finally {
+      setCreatingStory(false);
     }
   }
 
@@ -882,14 +952,27 @@ export function DossierPanel({
           <div className="min-h-[140px]">
             {activeTab === 'ai_brief' && (
               <AiResearchBriefView
+                dossier={activeDossier}
                 brief={activeDossier.ai_research_brief ?? null}
                 canWrite={canWrite}
+                canCreateStory={canCreateStory}
                 analyzing={analyzingAi}
                 savingReview={savingAiReview}
                 reviewNotesDraft={aiReviewNotesDraft}
+                previewAngleId={previewAngleId}
+                acknowledgeDraftBrief={acknowledgeDraftBrief}
+                creatingStory={creatingStory}
+                createStoryError={createStoryError}
                 onReviewNotesChange={setAiReviewNotesDraft}
                 onRunAnalysis={() => void handleRunAiAnalysis()}
                 onUpdateReview={(status) => void handleUpdateAiBriefReview(status)}
+                onOpenStoryPreview={openStoryPreview}
+                onCloseStoryPreview={closeStoryPreview}
+                onAcknowledgeDraftChange={(checked) => {
+                  setAcknowledgeDraftBrief(checked);
+                  if (checked) setCreateStoryError(null);
+                }}
+                onConfirmCreateStory={() => void handleCreateStoryDraft()}
                 renderRefBadges={renderRefBadges}
               />
             )}
@@ -1542,24 +1625,44 @@ function VerificationBadge({ status }: { status: VerificationStatus }) {
 }
 
 function AiResearchBriefView({
+  dossier,
   brief,
   canWrite,
+  canCreateStory,
   analyzing,
   savingReview,
   reviewNotesDraft,
+  previewAngleId,
+  acknowledgeDraftBrief,
+  creatingStory,
+  createStoryError,
   onReviewNotesChange,
   onRunAnalysis,
   onUpdateReview,
+  onOpenStoryPreview,
+  onCloseStoryPreview,
+  onAcknowledgeDraftChange,
+  onConfirmCreateStory,
   renderRefBadges,
 }: {
+  dossier: ResearchDossier;
   brief: AiResearchBrief | null;
   canWrite: boolean;
+  canCreateStory: boolean;
   analyzing: boolean;
   savingReview: boolean;
   reviewNotesDraft: string;
+  previewAngleId: string | null;
+  acknowledgeDraftBrief: boolean;
+  creatingStory: boolean;
+  createStoryError: string | null;
   onReviewNotesChange: (next: string) => void;
   onRunAnalysis: () => void;
   onUpdateReview: (status: DossierReviewStatus) => void;
+  onOpenStoryPreview: (angleId: string) => void;
+  onCloseStoryPreview: () => void;
+  onAcknowledgeDraftChange: (checked: boolean) => void;
+  onConfirmCreateStory: () => void;
   renderRefBadges: (refIds: string[]) => ReactNode;
 }) {
   if (!brief) {
@@ -1820,41 +1923,183 @@ function AiResearchBriefView({
           </p>
         ) : (
           <div className="space-y-2.5">
-            {brief.story_angles.map((angle) => (
-              <div key={angle.id} className="rounded-md border border-indigo-200 bg-white p-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="rounded border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
-                      {angle.claim_category === 'creative_addition'
-                        ? 'Creative Addition'
-                        : 'Research Hypothesis'}
-                    </span>
-                    <span className="rounded bg-stone-200 px-1.5 py-0.5 text-[10px] font-medium text-stone-700">
-                      {angle.evidence_strength.replace(/_/g, ' ')}
-                    </span>
-                  </div>
-                  {renderRefBadges(angle.reference_ids)}
-                </div>
-                <h4 className="mt-2 text-sm font-semibold text-stone-900">{angle.title}</h4>
-                <p className="mt-1 font-medium text-stone-800">Hook: {angle.hook}</p>
-                {angle.central_tension && (
-                  <p className="mt-1 text-stone-700">Central tension: {angle.central_tension}</p>
-                )}
-                {angle.psychological_mechanisms.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {angle.psychological_mechanisms.map((mech) => (
-                      <span
-                        key={mech}
-                        className="rounded border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[10px] text-stone-700"
-                      >
-                        {mech}
+            {brief.story_angles.map((angle) => {
+              const isPreviewOpen = previewAngleId === angle.id;
+              const isDraftBrief = brief.review_status === 'draft';
+              const canonicalLabel =
+                dossier.canonical_topic || dossier.topic_profile_display_name;
+              const validRefSet = new Set(dossier.references.map((r) => r.reference_id));
+              const validAngleRefs = angle.reference_ids.filter((rid) => validRefSet.has(rid));
+              return (
+                <div key={angle.id} className="rounded-md border border-indigo-200 bg-white p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
+                        {angle.claim_category === 'creative_addition'
+                          ? 'Creative Addition'
+                          : 'Research Hypothesis'}
                       </span>
-                    ))}
+                      <span className="rounded bg-stone-200 px-1.5 py-0.5 text-[10px] font-medium text-stone-700">
+                        {angle.evidence_strength.replace(/_/g, ' ')}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {renderRefBadges(angle.reference_ids)}
+                      <button
+                        type="button"
+                        disabled={!canCreateStory || creatingStory}
+                        title={
+                          canCreateStory
+                            ? 'Preview and create a Story Studio draft from this angle'
+                            : 'Requires stories:write permission to create a story draft'
+                        }
+                        onClick={() =>
+                          isPreviewOpen ? onCloseStoryPreview() : onOpenStoryPreview(angle.id)
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-md bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Clapperboard className="h-3 w-3" />
+                        {isPreviewOpen ? 'Close Preview' : 'Create Story Draft'}
+                      </button>
+                    </div>
                   </div>
-                )}
-                <p className="mt-1.5 text-[11px] text-amber-900">Caveat: {angle.evidence_caveats}</p>
-              </div>
-            ))}
+                  <h4 className="mt-2 text-sm font-semibold text-stone-900">{angle.title}</h4>
+                  <p className="mt-1 font-medium text-stone-800">Hook: {angle.hook}</p>
+                  {angle.central_tension && (
+                    <p className="mt-1 text-stone-700">Central tension: {angle.central_tension}</p>
+                  )}
+                  {angle.psychological_mechanisms.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {angle.psychological_mechanisms.map((mech) => (
+                        <span
+                          key={mech}
+                          className="rounded border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[10px] text-stone-700"
+                        >
+                          {mech}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <p className="mt-1.5 text-[11px] text-amber-900">Caveat: {angle.evidence_caveats}</p>
+
+                  {isPreviewOpen && (
+                    <div className="mt-3 space-y-2.5 rounded-md border border-indigo-300 bg-indigo-50/60 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-indigo-950">
+                          Preview Story Draft Import
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-stone-700">
+                            inspired_by_real_events
+                          </span>
+                          <span className="rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-stone-700">
+                            workflow: draft
+                          </span>
+                          <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-950">
+                            title_and_abstract_only
+                          </span>
+                          <ReviewStatusBadge status={brief.review_status} />
+                        </div>
+                      </div>
+
+                      <div className="grid gap-1.5 text-[11px] text-stone-800 sm:grid-cols-2">
+                        <div>
+                          <strong>Canonical Topic:</strong> {canonicalLabel} (
+                          <span className="font-mono">{dossier.topic_profile_id}</span>)
+                        </div>
+                        <div>
+                          <strong>Source Dossier / Brief:</strong>{' '}
+                          <span className="font-mono">
+                            #{dossier.id.slice(0, 8)} / {brief.id.slice(0, 8)}
+                          </span>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <strong>Angle Title:</strong> {angle.title}
+                        </div>
+                        <div className="sm:col-span-2">
+                          <strong>Validated Supporting References ({validAngleRefs.length}):</strong>{' '}
+                          <span className="font-mono">
+                            {validAngleRefs.length > 0 ? validAngleRefs.join(', ') : 'none'}
+                          </span>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <strong>Imported Evidence Categories:</strong> Supported findings with valid
+                          references as <span className="font-mono">documented_fact</span>,
+                          interpretations as <span className="font-mono">interpretation</span>, and
+                          this angle as{' '}
+                          <span className="font-mono">{angle.claim_category}</span>. Human
+                          verification stays required.
+                        </div>
+                        <div className="sm:col-span-2 text-amber-950">
+                          <strong>Caveats &amp; Limitations:</strong> {angle.evidence_caveats} —
+                          derived strictly from titles and abstracts only, not full-text studies.
+                        </div>
+                      </div>
+
+                      {isDraftBrief && (
+                        <div className="space-y-2 rounded border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-950">
+                          <div className="flex items-start gap-1.5 font-semibold">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                            <span>
+                              Unreviewed AI Brief Warning: This AI Research Brief is still in draft
+                              status. Verify every citation and caveat against the underlying papers
+                              before approving any story draft.
+                            </span>
+                          </div>
+                          <label className="flex cursor-pointer items-start gap-2">
+                            <input
+                              type="checkbox"
+                              checked={acknowledgeDraftBrief}
+                              onChange={(e) => onAcknowledgeDraftChange(e.target.checked)}
+                              disabled={creatingStory}
+                              className="mt-0.5 h-3.5 w-3.5 rounded border-amber-400 text-stone-900 focus:ring-stone-700"
+                            />
+                            <span>
+                              I acknowledge this AI brief is an unreviewed draft based on titles and
+                              abstracts only, and this story will start as{' '}
+                              <strong>inspired_by_real_events</strong> in <strong>draft</strong>{' '}
+                              status requiring human review.
+                            </span>
+                          </label>
+                        </div>
+                      )}
+
+                      {createStoryError && (
+                        <div className="rounded border border-red-300 bg-red-50 px-2.5 py-2 text-[11px] text-red-900">
+                          {createStoryError}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={creatingStory}
+                          onClick={onCloseStoryPreview}
+                          className="rounded border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={
+                            creatingStory || (isDraftBrief && !acknowledgeDraftBrief)
+                          }
+                          onClick={onConfirmCreateStory}
+                          className="inline-flex items-center gap-1.5 rounded bg-indigo-700 px-3 py-1 text-[11px] font-medium text-white hover:bg-indigo-800 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {creatingStory ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Clapperboard className="h-3 w-3" />
+                          )}
+                          {creatingStory ? 'Creating Story Draft...' : 'Confirm & Create Draft'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

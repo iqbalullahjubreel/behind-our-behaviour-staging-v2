@@ -116,11 +116,42 @@ interface LinkedDossierSummary {
   dossier_id: string;
   content_id: string;
   topic: string;
+  canonical_topic?: string;
+  queue_topic?: string;
+  topic_identity_mismatch?: boolean;
   topic_profile_id: string;
   review_status: string;
   evidence_quality_rating: string;
+  evidence_scope?: 'title_and_abstract_only';
+  ai_brief_id?: string | null;
+  ai_brief_review_status?: 'draft' | 'reviewed' | null;
+  ai_brief_unreviewed_warning?: string | null;
+  source_angle_id?: string | null;
   available_reference_ids: string[];
   linked_at: string;
+}
+
+interface SourceResearchHandoff {
+  dossier_id: string;
+  ai_brief_id: string;
+  ai_brief_review_status: 'draft' | 'reviewed';
+  ai_brief_unreviewed_warning: string | null;
+  unreviewed_ai_brief_acknowledged: boolean;
+  source_angle_id: string;
+  source_angle_category: 'hypothesis' | 'creative_addition';
+  source_angle_title: string;
+  opening_hook: string;
+  central_tension: string;
+  premise: string;
+  canonical_topic: string;
+  queue_topic: string;
+  topic_profile_id: string;
+  topic_identity_mismatch: boolean;
+  evidence_scope: 'title_and_abstract_only';
+  psychological_mechanisms: string[];
+  evidence_caveats: string;
+  supporting_reference_ids: string[];
+  imported_at: string;
 }
 
 interface StoryFactualClaim {
@@ -185,6 +216,7 @@ interface StoryProject {
         | 'has_unsupported_claims'
         | 'source_linked_requires_human_review';
     };
+    source_research_handoff?: SourceResearchHandoff | null;
   };
   review_history: Array<{
     id: string;
@@ -219,6 +251,8 @@ type StudioTab = 'brief' | 'bible' | 'characters' | 'episodes' | 'research' | 'r
 interface StoryStudioPanelProps {
   canWrite: boolean;
   canApprove: boolean;
+  initialSelectedStoryId?: string | null;
+  onInitialStoryConsumed?: () => void;
   apiFetch: (input: string, init?: RequestInit) => Promise<Response>;
   onNotice: (message: string, tone?: 'success' | 'warning') => void;
   onError: (message: string) => void;
@@ -241,11 +275,16 @@ function splitComma(text: string): string[] {
 export function StoryStudioPanel({
   canWrite,
   canApprove,
+  initialSelectedStoryId = null,
+  onInitialStoryConsumed,
   apiFetch,
   onNotice,
   onError,
 }: StoryStudioPanelProps) {
   const [stories, setStories] = useState<StoryProject[]>([]);
+  const [persistenceMode, setPersistenceMode] = useState<'supabase-postgres' | 'in-memory' | null>(
+    null,
+  );
   const [suggestedGenres, setSuggestedGenres] = useState<string[]>([
     'mystery',
     'suspense',
@@ -363,6 +402,12 @@ export function StoryStudioPanel({
 
         const list: StoryProject[] = Array.isArray(storiesData.stories) ? storiesData.stories : [];
         setStories(list);
+        if (
+          storiesData.persistence === 'supabase-postgres' ||
+          storiesData.persistence === 'in-memory'
+        ) {
+          setPersistenceMode(storiesData.persistence);
+        }
         if (Array.isArray(storiesData.suggestedGenres)) {
           setSuggestedGenres(storiesData.suggestedGenres);
         }
@@ -390,8 +435,17 @@ export function StoryStudioPanel({
   );
 
   useEffect(() => {
-    void loadStories();
+    void loadStories(initialSelectedStoryId ?? undefined);
   }, [loadStories]);
+
+  useEffect(() => {
+    if (!initialSelectedStoryId) return;
+    setSelectedStoryId(initialSelectedStoryId);
+    setActiveTab('research');
+    void loadStories(initialSelectedStoryId).finally(() => {
+      onInitialStoryConsumed?.();
+    });
+  }, [initialSelectedStoryId, loadStories, onInitialStoryConsumed]);
 
   const activeStory = useMemo(
     () => stories.find((s) => s.id === selectedStoryId) ?? stories[0] ?? null,
@@ -529,6 +583,9 @@ export function StoryStudioPanel({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to create story project.');
+      if (data.persistence === 'supabase-postgres' || data.persistence === 'in-memory') {
+        setPersistenceMode(data.persistence);
+      }
       replaceStoryInList(data as StoryProject);
       setNewTitle('');
       setNewDescription('');
@@ -773,8 +830,21 @@ export function StoryStudioPanel({
           <span className="rounded border border-stone-300 bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-700">
             Stage 1H Foundation
           </span>
-          <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
-            In-Memory Staging Store
+          <span
+            data-testid="story-persistence-badge"
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+              persistenceMode === 'supabase-postgres'
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                : persistenceMode === 'in-memory'
+                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                  : 'border-stone-300 bg-stone-50 text-stone-600'
+            }`}
+          >
+            {persistenceMode === 'supabase-postgres'
+              ? 'Supabase Postgres'
+              : persistenceMode === 'in-memory'
+                ? 'In-Memory Store'
+                : 'Checking Store...'}
           </span>
         </div>
 
@@ -2119,21 +2189,145 @@ export function StoryStudioPanel({
                 </div>
               )}
 
+              {activeStory.research_integration.source_research_handoff && (
+                <div className="space-y-2 rounded-md border border-indigo-200 bg-indigo-50/50 p-3 text-xs text-stone-900">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-indigo-950">
+                      Imported AI Research Angle Handoff
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-950">
+                        {activeStory.research_integration.source_research_handoff.evidence_scope}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          activeStory.research_integration.source_research_handoff
+                            .ai_brief_review_status === 'reviewed'
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                            : 'border-amber-300 bg-amber-100 text-amber-950'
+                        }`}
+                      >
+                        AI Brief:{' '}
+                        {
+                          activeStory.research_integration.source_research_handoff
+                            .ai_brief_review_status
+                        }
+                      </span>
+                    </div>
+                  </div>
+
+                  {activeStory.research_integration.source_research_handoff
+                    .ai_brief_unreviewed_warning && (
+                    <div className="flex items-start gap-1.5 rounded border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] font-medium text-amber-950">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                      <span>
+                        {
+                          activeStory.research_integration.source_research_handoff
+                            .ai_brief_unreviewed_warning
+                        }
+                        {activeStory.research_integration.source_research_handoff
+                          .unreviewed_ai_brief_acknowledged
+                          ? ' (Acknowledged during import.)'
+                          : ''}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="grid gap-1.5 text-[11px] sm:grid-cols-2">
+                    <div>
+                      <strong>Canonical Topic:</strong>{' '}
+                      {activeStory.research_integration.source_research_handoff.canonical_topic} (
+                      <span className="font-mono">
+                        {activeStory.research_integration.source_research_handoff.topic_profile_id}
+                      </span>
+                      )
+                    </div>
+                    <div>
+                      <strong>Source Dossier / Brief / Angle:</strong>{' '}
+                      <span className="font-mono">
+                        #
+                        {activeStory.research_integration.source_research_handoff.dossier_id.slice(
+                          0,
+                          8,
+                        )}{' '}
+                        /{' '}
+                        {activeStory.research_integration.source_research_handoff.ai_brief_id.slice(
+                          0,
+                          8,
+                        )}{' '}
+                        / {activeStory.research_integration.source_research_handoff.source_angle_id}
+                      </span>
+                    </div>
+                    {activeStory.research_integration.source_research_handoff
+                      .topic_identity_mismatch && (
+                      <div className="sm:col-span-2 text-blue-950">
+                        <strong>Preserved Historical Queue Title:</strong> “
+                        {activeStory.research_integration.source_research_handoff.queue_topic}” (kept
+                        for auditability; not used as canonical topic).
+                      </div>
+                    )}
+                    {activeStory.research_integration.source_research_handoff
+                      .psychological_mechanisms.length > 0 && (
+                      <div className="sm:col-span-2">
+                        <strong>Psychological Mechanisms:</strong>{' '}
+                        {activeStory.research_integration.source_research_handoff.psychological_mechanisms.join(
+                          ', ',
+                        )}
+                      </div>
+                    )}
+                    <div className="sm:col-span-2">
+                      <strong>Supporting Angle References:</strong>{' '}
+                      <span className="font-mono">
+                        {activeStory.research_integration.source_research_handoff
+                          .supporting_reference_ids.length > 0
+                          ? activeStory.research_integration.source_research_handoff.supporting_reference_ids.join(
+                              ', ',
+                            )
+                          : 'none'}
+                      </span>
+                    </div>
+                    <div className="sm:col-span-2 text-amber-950">
+                      <strong>Evidence Caveats:</strong>{' '}
+                      {activeStory.research_integration.source_research_handoff.evidence_caveats}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {activeStory.research_integration.linked_dossiers.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="font-semibold text-stone-700">Linked Research Dossiers</div>
                   {activeStory.research_integration.linked_dossiers.map((ld) => (
                     <div
                       key={ld.dossier_id}
-                      className="rounded border border-stone-200 bg-white px-3 py-2"
+                      className="rounded border border-stone-200 bg-white px-3 py-2 space-y-1"
                     >
-                      <span className="font-mono font-semibold text-stone-900">
-                        #{ld.dossier_id.slice(0, 8)}
-                      </span>{' '}
-                      • {ld.topic} •{' '}
-                      <span className="text-stone-600">
-                        Refs: {ld.available_reference_ids.join(', ') || 'none'}
-                      </span>
+                      <div>
+                        <span className="font-mono font-semibold text-stone-900">
+                          #{ld.dossier_id.slice(0, 8)}
+                        </span>{' '}
+                        • {ld.canonical_topic || ld.topic} •{' '}
+                        <span className="text-stone-600">
+                          Refs: {ld.available_reference_ids.join(', ') || 'none'}
+                        </span>
+                      </div>
+                      {(ld.ai_brief_id || ld.evidence_scope || ld.topic_identity_mismatch) && (
+                        <div className="flex flex-wrap gap-2 text-[11px] text-stone-600">
+                          {ld.evidence_scope && (
+                            <span className="font-mono">{ld.evidence_scope}</span>
+                          )}
+                          {ld.ai_brief_id && (
+                            <span>
+                              AI Brief:{' '}
+                              <span className="font-mono">{ld.ai_brief_id.slice(0, 8)}</span> (
+                              {ld.ai_brief_review_status ?? 'unknown'})
+                            </span>
+                          )}
+                          {ld.topic_identity_mismatch && ld.queue_topic && (
+                            <span>Queue title preserved: “{ld.queue_topic}”</span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

@@ -226,6 +226,7 @@ export default function App() {
   const [queuingStage, setQueuingStage] = useState<PipelineStage | null>(null);
   const activeJobIdsRef = useRef<Set<string>>(new Set());
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('research');
+  const [pendingStoryId, setPendingStoryId] = useState<string | null>(null);
   const [opsRefreshSignal, setOpsRefreshSignal] = useState<number>(0);
 
   const clearAuthenticatedSession = useCallback((notice?: string) => {
@@ -1422,6 +1423,7 @@ export default function App() {
           contentId={selectedContentId}
           profileId={selectedProfileId}
           canWrite={canWriteResearch}
+          canCreateStory={canWriteStories}
           apiFetch={apiFetch}
           onNotice={(message, tone = 'success') => {
             setErrorMessage(null);
@@ -1432,6 +1434,10 @@ export default function App() {
           onError={(message) => {
             setErrorMessage(message);
           }}
+          onStoryCreated={(story) => {
+            setPendingStoryId(story.id);
+            setWorkspaceTab('stories');
+          }}
         />
           </>
         )}
@@ -1440,6 +1446,8 @@ export default function App() {
         <StoryStudioPanel
           canWrite={canWriteStories}
           canApprove={canApproveStories}
+          initialSelectedStoryId={pendingStoryId}
+          onInitialStoryConsumed={() => setPendingStoryId(null)}
           apiFetch={apiFetch}
           onNotice={(message, tone = 'success') => {
             setErrorMessage(null);

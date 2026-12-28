@@ -67,6 +67,7 @@ import {
   addOrUpdateEpisode,
   addStoryFactualClaim,
   buildContinuityReport,
+  createStoryFromAiAngle,
   createStoryProject,
   getStoryProject,
   linkResearchDossierToStory,
@@ -836,6 +837,42 @@ export function createApp(options?: {
       return res.status(500).json({ error: msg });
     }
   });
+
+  app.post(
+    '/api/stories/from-research',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const created = await createStoryFromAiAngle({
+          dossierId: body.dossierId ?? body.dossier_id,
+          angleId: body.angleId ?? body.angle_id,
+          classification: body.classification,
+          structureType: body.structureType ?? body.structure_type,
+          targetDurationSeconds: body.targetDurationSeconds ?? body.target_duration_seconds,
+          intendedAudience: body.intendedAudience ?? body.intended_audience,
+          intendedPlatform: body.intendedPlatform ?? body.intended_platform,
+          acknowledgeDraftBrief: body.acknowledgeDraftBrief ?? body.acknowledge_draft_brief,
+          includeBriefClaims: body.includeBriefClaims ?? body.include_brief_claims,
+          actor,
+        });
+        return res.status(201).json({
+          ...created,
+          continuity_report: buildContinuityReport(created),
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg =
+          error instanceof Error ? error.message : 'Failed to create story from research angle';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   app.patch(
     '/api/stories/:storyId',

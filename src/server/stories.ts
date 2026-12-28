@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { StoryUniverseContext } from './creativeEngine.js';
-import type { ResearchDossier } from './dossier.js';
+import { resolveCanonicalResearchTopic, type ResearchDossier } from './dossier.js';
 import { store } from './store.js';
 
 export type StoryClassification =
@@ -215,11 +215,42 @@ export interface LinkedDossierSummary {
   dossier_id: string;
   content_id: string;
   topic: string;
+  canonical_topic?: string;
+  queue_topic?: string;
+  topic_identity_mismatch?: boolean;
   topic_profile_id: string;
   review_status: ResearchDossier['review_status'];
   evidence_quality_rating: ResearchDossier['evidence_quality_rating'];
+  evidence_scope?: 'title_and_abstract_only';
+  ai_brief_id?: string | null;
+  ai_brief_review_status?: 'draft' | 'reviewed' | null;
+  ai_brief_unreviewed_warning?: string | null;
+  source_angle_id?: string | null;
   available_reference_ids: string[];
   linked_at: string;
+}
+
+export interface SourceResearchHandoff {
+  dossier_id: string;
+  ai_brief_id: string;
+  ai_brief_review_status: 'draft' | 'reviewed';
+  ai_brief_unreviewed_warning: string | null;
+  unreviewed_ai_brief_acknowledged: boolean;
+  source_angle_id: string;
+  source_angle_category: 'hypothesis' | 'creative_addition';
+  source_angle_title: string;
+  opening_hook: string;
+  central_tension: string;
+  premise: string;
+  canonical_topic: string;
+  queue_topic: string;
+  topic_profile_id: string;
+  topic_identity_mismatch: boolean;
+  evidence_scope: 'title_and_abstract_only';
+  psychological_mechanisms: string[];
+  evidence_caveats: string;
+  supporting_reference_ids: string[];
+  imported_at: string;
 }
 
 export interface StoryFactualClaim {
@@ -252,6 +283,7 @@ export interface StoryResearchIntegration {
   documented_inspiration: string;
   fictionalized_elements: string[];
   factual_integrity_summary: StoryFactualIntegritySummary;
+  source_research_handoff?: SourceResearchHandoff | null;
 }
 
 export interface StoryReviewEntry {
@@ -411,7 +443,10 @@ function computeFactualIntegrity(
     all_documented_claims_have_valid_sources: allDocumentedHaveSources,
     source_links_prove_truth: false,
     requires_human_verification:
-      classification !== 'fictional' || documentedClaims.length > 0 || interpretations.length > 0,
+      classification !== 'fictional' ||
+      linkedDossiers.length > 0 ||
+      documentedClaims.length > 0 ||
+      interpretations.length > 0,
     integrity_status: integrityStatus,
   };
 }
@@ -1455,13 +1490,27 @@ export async function linkResearchDossierToStory(
     throw new StoryError(`Research dossier "${cleanDossierId}" not found.`, 404);
   }
 
+  const topicIdentity = resolveCanonicalResearchTopic(dossier);
+  const aiBrief = dossier.ai_research_brief ?? null;
+  const unreviewedWarning =
+    aiBrief && aiBrief.review_status === 'draft'
+      ? 'AI Research Brief is still in DRAFT status and has not been human-reviewed.'
+      : null;
+
   const summary: LinkedDossierSummary = {
     dossier_id: dossier.id,
     content_id: dossier.content_id,
-    topic: dossier.topic,
+    topic: topicIdentity.canonicalTopic,
+    canonical_topic: topicIdentity.canonicalTopic,
+    queue_topic: topicIdentity.queueTopic,
+    topic_identity_mismatch: topicIdentity.hasMismatch,
     topic_profile_id: dossier.topic_profile_id,
     review_status: dossier.review_status,
     evidence_quality_rating: dossier.evidence_quality_rating,
+    evidence_scope: 'title_and_abstract_only',
+    ai_brief_id: aiBrief?.id ?? null,
+    ai_brief_review_status: aiBrief?.review_status ?? null,
+    ai_brief_unreviewed_warning: unreviewedWarning,
     available_reference_ids: dossier.references.map((r) => r.reference_id),
     linked_at: new Date().toISOString(),
   };
@@ -1483,6 +1532,331 @@ export async function linkResearchDossierToStory(
     now,
   );
   story.updated_at = now;
+  refreshStoryDerivedFields(story);
+  return store.saveStory(story);
+}
+
+export interface CreateStoryFromAiAngleInput {
+  dossierId: unknown;
+  angleId: unknown;
+  classification?: unknown;
+  structureType?: unknown;
+  targetDurationSeconds?: unknown;
+  intendedAudience?: unknown;
+  intendedPlatform?: unknown;
+  acknowledgeDraftBrief?: unknown;
+  includeBriefClaims?: unknown;
+  actor?: StoryActor | null;
+}
+
+const DRAFT_AI_BRIEF_WARNING =
+  'UNREVIEWED AI BRIEF WARNING: Source AI Research Brief is in draft status and has not completed independent human review. Verify every citation and caveat against the underlying papers before approval.';
+
+const ABSTRACT_ONLY_LIMITATION_NOTE =
+  'EVIDENCE SCOPE LIMITATION (title_and_abstract_only): Findings and story hypotheses are derived from paper titles and abstracts only, not full-text studies.';
+
+export async function createStoryFromAiAngle(
+  input: CreateStoryFromAiAngleInput,
+): Promise<StoryProject> {
+  const cleanDossierId = cleanString(input.dossierId, 120);
+  if (!cleanDossierId) {
+    throw new StoryError('dossierId is required.', 400);
+  }
+
+  const cleanAngleId = cleanString(input.angleId, 120);
+  if (!cleanAngleId) {
+    throw new StoryError('angleId is required.', 400);
+  }
+
+  const dossier = await store.getDossier(cleanDossierId);
+  if (!dossier) {
+    throw new StoryError(`Research dossier "${cleanDossierId}" not found.`, 404);
+  }
+
+  const aiBrief = dossier.ai_research_brief;
+  if (!aiBrief) {
+    throw new StoryError(
+      `Research dossier "${cleanDossierId}" does not have an AI Research Brief yet. Run AI analysis before creating a story draft.`,
+      400,
+    );
+  }
+
+  const angle = aiBrief.story_angles.find((a) => a.id === cleanAngleId);
+  if (!angle) {
+    throw new StoryError(
+      `AI story angle "${cleanAngleId}" was not found in AI Research Brief "${aiBrief.id}".`,
+      404,
+    );
+  }
+
+  const isDraftBrief = aiBrief.review_status === 'draft';
+  const acknowledgedDraft = input.acknowledgeDraftBrief === true;
+  if (isDraftBrief && !acknowledgedDraft) {
+    throw new StoryError(
+      'This AI Research Brief is still in draft (unreviewed) status. Explicit acknowledgement (acknowledgeDraftBrief: true) is required before creating a story draft from it.',
+      400,
+    );
+  }
+
+  const rawClassification =
+    typeof input.classification === 'string' && input.classification.trim()
+      ? input.classification.trim()
+      : 'inspired_by_real_events';
+  if (!VALID_STORY_CLASSIFICATIONS.has(rawClassification as StoryClassification)) {
+    throw new StoryError(
+      'Invalid story classification. Expected "fictional", "documented_real", or "inspired_by_real_events".',
+      400,
+    );
+  }
+  if (rawClassification === 'documented_real') {
+    throw new StoryError(
+      'Stories imported from AI Research Brief angles cannot be automatically classified as "documented_real". Create the draft as "inspired_by_real_events" and reclassify manually only after full human verification.',
+      400,
+    );
+  }
+  const classification = rawClassification as StoryClassification;
+
+  const rawStructure =
+    typeof input.structureType === 'string' && input.structureType.trim()
+      ? input.structureType.trim()
+      : 'standalone';
+  if (!VALID_STRUCTURE_TYPES.has(rawStructure as StoryStructureType)) {
+    throw new StoryError('Invalid structureType. Expected "standalone" or "series".', 400);
+  }
+  const structureType = rawStructure as StoryStructureType;
+
+  const targetDurationSeconds = normalizeDuration(input.targetDurationSeconds, 60);
+  const includeBriefClaims = input.includeBriefClaims !== false;
+  const now = new Date().toISOString();
+
+  const topicIdentity = resolveCanonicalResearchTopic(dossier);
+  const availableRefIds = dossier.references.map((r) => r.reference_id);
+  const availableRefSet = new Set(availableRefIds);
+  const filterValidRefs = (refs: string[] | undefined): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const rid of refs ?? []) {
+      const cleaned = cleanString(rid, 40);
+      if (!cleaned || seen.has(cleaned) || !availableRefSet.has(cleaned)) continue;
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+    return out;
+  };
+
+  const validAngleRefs = filterValidRefs(angle.reference_ids);
+  const mechanisms = cleanStringArray(angle.psychological_mechanisms, 20, 120);
+  const caveats = cleanString(angle.evidence_caveats, 1000) || ABSTRACT_ONLY_LIMITATION_NOTE;
+  const unreviewedWarning = isDraftBrief ? DRAFT_AI_BRIEF_WARNING : null;
+
+  const openingHook = cleanString(angle.hook, 600);
+  const centralTension = cleanString(angle.central_tension, 1000);
+  const storyTitle = cleanString(angle.title, 200) || `${topicIdentity.canonicalTopic} Story Draft`;
+
+  const premiseParts = [
+    `Canonical research topic: ${topicIdentity.canonicalTopic} (profile: ${dossier.topic_profile_id}).`,
+    centralTension ? `Central tension: ${centralTension}` : '',
+    mechanisms.length > 0 ? `Psychological mechanisms: ${mechanisms.join(', ')}.` : '',
+    `Evidence caveats: ${caveats}`,
+    ABSTRACT_ONLY_LIMITATION_NOTE,
+    unreviewedWarning ?? '',
+  ].filter(Boolean);
+  const premise = cleanString(premiseParts.join('\n\n'), 1500);
+
+  const documentedInspirationParts = [
+    `Imported from AI story angle "${storyTitle}" (${angle.id}) in AI Research Brief ${aiBrief.id} (${aiBrief.review_status}) on dossier #${dossier.id.slice(0, 8)}.`,
+    `Canonical topic: ${topicIdentity.canonicalTopic}.`,
+    topicIdentity.hasMismatch
+      ? `Historical queue title preserved for auditability (not used as canonical topic): "${topicIdentity.queueTopic}".`
+      : '',
+    `Caveats: ${caveats}`,
+    ABSTRACT_ONLY_LIMITATION_NOTE,
+    unreviewedWarning ?? '',
+  ].filter(Boolean);
+  const documentedInspiration = cleanString(documentedInspirationParts.join(' '), 1500);
+
+  const linkedSummary: LinkedDossierSummary = {
+    dossier_id: dossier.id,
+    content_id: dossier.content_id,
+    topic: topicIdentity.canonicalTopic,
+    canonical_topic: topicIdentity.canonicalTopic,
+    queue_topic: topicIdentity.queueTopic,
+    topic_identity_mismatch: topicIdentity.hasMismatch,
+    topic_profile_id: dossier.topic_profile_id,
+    review_status: dossier.review_status,
+    evidence_quality_rating: dossier.evidence_quality_rating,
+    evidence_scope: 'title_and_abstract_only',
+    ai_brief_id: aiBrief.id,
+    ai_brief_review_status: aiBrief.review_status,
+    ai_brief_unreviewed_warning: unreviewedWarning,
+    source_angle_id: angle.id,
+    available_reference_ids: availableRefIds,
+    linked_at: now,
+  };
+
+  // Build claims strictly preserving epistemic categories and validating every reference ID.
+  const rawClaims: Array<{
+    claim_text: string;
+    claim_category: StoryClaimCategory;
+    dossier_id: string | null;
+    reference_ids: string[];
+  }> = [];
+
+  const angleClaimCategory: StoryClaimCategory =
+    angle.claim_category === 'creative_addition' ? 'creative_addition' : 'hypothesis';
+  const angleClaimText = cleanString(
+    `${storyTitle}: ${openingHook}${centralTension ? ` — ${centralTension}` : ''}`,
+    1000,
+  );
+  if (angleClaimText) {
+    rawClaims.push({
+      claim_text: angleClaimText,
+      claim_category: angleClaimCategory,
+      dossier_id: angleClaimCategory === 'creative_addition' ? null : dossier.id,
+      reference_ids: angleClaimCategory === 'creative_addition' ? [] : validAngleRefs,
+    });
+  }
+
+  if (includeBriefClaims) {
+    for (const finding of aiBrief.supported_findings) {
+      const validRefs = filterValidRefs(finding.reference_ids);
+      // Only import as documented_fact when backed by at least one validated dossier reference.
+      if (validRefs.length === 0) continue;
+      const statement = cleanString(finding.statement, 1000);
+      if (!statement) continue;
+      rawClaims.push({
+        claim_text: statement,
+        claim_category: 'documented_fact',
+        dossier_id: dossier.id,
+        reference_ids: validRefs,
+      });
+    }
+
+    for (const interp of aiBrief.interpretations) {
+      const validRefs = filterValidRefs(interp.reference_ids);
+      const statement = cleanString(interp.statement, 1000);
+      if (!statement) continue;
+      rawClaims.push({
+        claim_text: statement,
+        claim_category: 'interpretation',
+        dossier_id: dossier.id,
+        reference_ids: validRefs,
+      });
+    }
+  }
+
+  const evaluatedClaims = rawClaims.map((claim) =>
+    evaluateStoryClaim(classification, [linkedSummary], claim),
+  );
+
+  // Deduplicate all validated references across the angle and imported claims (brief reference list).
+  const allValidBriefRefs = Array.from(
+    new Set([
+      ...validAngleRefs,
+      ...evaluatedClaims.flatMap((c) => c.reference_ids),
+    ]),
+  ).slice(0, 30);
+
+  const handoff: SourceResearchHandoff = {
+    dossier_id: dossier.id,
+    ai_brief_id: aiBrief.id,
+    ai_brief_review_status: aiBrief.review_status,
+    ai_brief_unreviewed_warning: unreviewedWarning,
+    unreviewed_ai_brief_acknowledged: isDraftBrief ? acknowledgedDraft : false,
+    source_angle_id: angle.id,
+    source_angle_category: angle.claim_category,
+    source_angle_title: storyTitle,
+    opening_hook: openingHook,
+    central_tension: centralTension,
+    premise,
+    canonical_topic: topicIdentity.canonicalTopic,
+    queue_topic: topicIdentity.queueTopic,
+    topic_profile_id: dossier.topic_profile_id,
+    topic_identity_mismatch: topicIdentity.hasMismatch,
+    evidence_scope: 'title_and_abstract_only',
+    psychological_mechanisms: mechanisms,
+    evidence_caveats: caveats,
+    supporting_reference_ids: validAngleRefs,
+    imported_at: now,
+  };
+
+  const tags = cleanStringArray(
+    [
+      topicIdentity.canonicalTopic.toLowerCase(),
+      'ai-research-handoff',
+      'title-and-abstract-only',
+      ...(isDraftBrief ? ['unreviewed-ai-brief'] : ['reviewed-ai-brief']),
+      ...mechanisms.slice(0, 4).map((m) => m.toLowerCase()),
+    ],
+    20,
+    50,
+  );
+
+  const story: StoryProject = {
+    id: `story-${randomUUID()}`,
+    title: storyTitle,
+    description: cleanString(
+      `${openingHook}${centralTension ? ` ${centralTension}` : ''}`,
+      2000,
+    ),
+    genre: 'behavioural-psychology',
+    tags,
+    classification,
+    structure_type: structureType,
+    intended_audience: cleanString(input.intendedAudience, 200) || 'General audience',
+    intended_platform: cleanString(input.intendedPlatform, 100) || 'YouTube Shorts',
+    video_format: 'vertical-9:16',
+    target_duration_seconds: targetDurationSeconds,
+    workflow_status: 'draft',
+    content_revision: 1,
+    approved_revision: null,
+    approval_invalidated_at: null,
+    approval_invalidation_reason: null,
+    script_production_eligible: false,
+    story_bible: createEmptyBible(),
+    characters: [],
+    series_info:
+      structureType === 'series'
+        ? {
+            series_title: storyTitle,
+            arc_summary: centralTension,
+            story_arcs: [],
+          }
+        : null,
+    episodes: [],
+    brief: {
+      ...createEmptyBrief(classification, targetDurationSeconds),
+      premise,
+      opening_hook: openingHook,
+      central_conflict: centralTension,
+      intended_duration_seconds: targetDurationSeconds,
+      classification,
+      research_reference_ids: allValidBriefRefs,
+    },
+    research_integration: {
+      linked_dossier_ids: [dossier.id],
+      linked_dossiers: [linkedSummary],
+      factual_claims: evaluatedClaims,
+      documented_inspiration: documentedInspiration,
+      fictionalized_elements:
+        angleClaimCategory === 'creative_addition'
+          ? [cleanString(`Creative framing angle: ${storyTitle}`, 300)]
+          : [],
+      factual_integrity_summary: computeFactualIntegrity(
+        classification,
+        [linkedSummary],
+        evaluatedClaims,
+      ),
+      source_research_handoff: handoff,
+    },
+    review_history: [],
+    created_by: input.actor ? { userId: input.actor.userId, role: input.actor.role } : null,
+    approved_by: null,
+    approved_at: null,
+    created_at: now,
+    updated_at: now,
+  };
+
   refreshStoryDerivedFields(story);
   return store.saveStory(story);
 }
