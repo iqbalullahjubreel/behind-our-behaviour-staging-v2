@@ -1913,6 +1913,74 @@ export async function addStoryFactualClaim(
   };
 }
 
+export async function updateStoryFactualClaim(
+  storyId: string,
+  claimId: string,
+  input: {
+    claim_text?: unknown;
+    claim_category?: unknown;
+    dossier_id?: unknown;
+    reference_ids?: unknown;
+  },
+): Promise<{ story: StoryProject; claim: StoryFactualClaim }> {
+  const story = await getStoryProject(storyId);
+  const idx = story.research_integration.factual_claims.findIndex((c) => c.id === claimId);
+  if (idx === -1) {
+    throw new StoryError(`Claim "${claimId}" not found on story "${storyId}".`, 404);
+  }
+  const existing = story.research_integration.factual_claims[idx];
+  const nextText =
+    input.claim_text !== undefined ? cleanString(input.claim_text, 1000) : existing.claim_text;
+  if (!nextText) {
+    throw new StoryError('claim_text cannot be empty.', 400);
+  }
+  const rawCategory =
+    input.claim_category !== undefined
+      ? String(input.claim_category).trim()
+      : existing.claim_category;
+  if (!VALID_CLAIM_CATEGORIES.has(rawCategory as StoryClaimCategory)) {
+    throw new StoryError(
+      'Invalid claim_category. Expected "documented_fact", "interpretation", "hypothesis", or "creative_addition".',
+      400,
+    );
+  }
+  const nextDossierId =
+    input.dossier_id !== undefined
+      ? typeof input.dossier_id === 'string'
+        ? input.dossier_id
+        : null
+      : existing.dossier_id;
+  const nextReferenceIds =
+    input.reference_ids !== undefined
+      ? Array.isArray(input.reference_ids)
+        ? input.reference_ids.map((r) => String(r))
+        : []
+      : existing.reference_ids;
+
+  const updated = evaluateStoryClaim(story.classification, story.research_integration.linked_dossiers, {
+    id: existing.id,
+    claim_text: nextText,
+    claim_category: rawCategory as StoryClaimCategory,
+    dossier_id: nextDossierId,
+    reference_ids: nextReferenceIds,
+  });
+
+  story.research_integration.factual_claims[idx] = updated;
+  const now = new Date().toISOString();
+  recordContentRevisionAndInvalidateApproval(
+    story,
+    `Story claim ${existing.id} (${updated.claim_category}) updated during audit.`,
+    now,
+  );
+  story.updated_at = now;
+  refreshStoryDerivedFields(story);
+  const saved = await store.saveStory(story);
+  return {
+    story: saved,
+    claim: saved.research_integration.factual_claims.find((c) => c.id === existing.id)!,
+  };
+}
+
 export async function transitionStoryWorkflow(
   storyId: string,
   input: {

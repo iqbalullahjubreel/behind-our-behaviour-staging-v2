@@ -66,6 +66,7 @@ import {
   addOrUpdateCharacter,
   addOrUpdateEpisode,
   addStoryFactualClaim,
+  updateStoryFactualClaim,
   buildContinuityReport,
   createStoryFromAiAngle,
   createStoryProject,
@@ -151,6 +152,7 @@ import {
   discardStoryDevelopmentDraft,
   refineStoryDevelopmentDraft,
   reviewStoryDevelopmentDraft,
+  patchStoryDevelopmentDraft,
 } from './src/server/storyDevelopmentAgent.js';
 import {
   ScriptAgentError,
@@ -1152,6 +1154,38 @@ export function createApp(options?: {
     },
   );
 
+  app.patch(
+    '/api/stories/:storyId/claims/:claimId',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, claim } = await updateStoryFactualClaim(
+          req.params.storyId,
+          req.params.claimId,
+          {
+            claim_text: body.claim_text,
+            claim_category: body.claim_category,
+            dossier_id: body.dossier_id,
+            reference_ids: body.reference_ids,
+          },
+        );
+        return res.json({
+          claim,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update story claim';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
   // AI Story Development Agent & Selective Application (Capabilities 1 & 2)
   app.post(
     '/api/stories/:storyId/develop',
@@ -1241,6 +1275,41 @@ export function createApp(options?: {
           return res.status(error.statusCode).json({ error: error.message });
         }
         const msg = error instanceof Error ? error.message : 'Failed to review AI story draft';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/stories/:storyId/develop',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, draft } = await patchStoryDevelopmentDraft(req.params.storyId, {
+          brief: body.brief,
+          story_bible: body.story_bible,
+          scene_outline: body.scene_outline,
+          proposed_claims: body.proposed_claims,
+          flagged_items: body.flagged_items,
+          warnings: body.warnings,
+          auditNote: body.auditNote,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.json({
+          draft,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof StoryDevelopmentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update AI story draft';
         return res.status(500).json({ error: msg });
       }
     },

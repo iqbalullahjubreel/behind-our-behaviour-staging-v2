@@ -819,6 +819,213 @@ export async function reviewStoryDevelopmentDraft(
   return { story: saved, draft };
 }
 
+export async function patchStoryDevelopmentDraft(
+  storyId: string,
+  input: {
+    brief?: Partial<AiStoryDevelopmentDraft['brief']>;
+    story_bible?: Partial<AiStoryDevelopmentDraft['story_bible']>;
+    scene_outline?: DevelopedSceneBeat[];
+    proposed_claims?: ProposedClaimDraft[];
+    flagged_items?: Array<{ section: string; text: string; reason: string }>;
+    warnings?: string[];
+    auditNote?: string;
+    actor?: StoryActor;
+  },
+): Promise<{ story: StoryProject; draft: AiStoryDevelopmentDraft }> {
+  let story: StoryProject;
+  try {
+    story = await getStoryProject(storyId);
+  } catch {
+    throw new StoryDevelopmentError(`Story "${storyId}" not found.`, 404);
+  }
+  const draft = story.ai_development_draft;
+  if (!draft) {
+    throw new StoryDevelopmentError('No AI development draft found on this story.', 404);
+  }
+
+  const validRefSet = getValidReferenceSet(story);
+  const isDocumentedReal = story.classification === 'documented_real';
+  const now = new Date().toISOString();
+
+  if (input.brief && typeof input.brief === 'object') {
+    const b = input.brief;
+    draft.brief = {
+      ...draft.brief,
+      ...(b.premise !== undefined ? { premise: cleanStr(b.premise, 1500) } : {}),
+      ...(b.audience_promise !== undefined
+        ? { audience_promise: cleanStr(b.audience_promise, 800) }
+        : {}),
+      ...(b.opening_hook !== undefined ? { opening_hook: cleanStr(b.opening_hook, 600) } : {}),
+      ...(b.central_conflict !== undefined
+        ? { central_conflict: cleanStr(b.central_conflict, 1000) }
+        : {}),
+      ...(b.stakes !== undefined ? { stakes: cleanStr(b.stakes, 1000) } : {}),
+      ...(b.escalation !== undefined ? { escalation: cleanStr(b.escalation, 1200) } : {}),
+      ...(b.major_revelations_or_twists !== undefined
+        ? {
+            major_revelations_or_twists: isDocumentedReal
+              ? ''
+              : cleanStr(b.major_revelations_or_twists, 1200),
+          }
+        : {}),
+      ...(b.ending_and_payoff !== undefined
+        ? { ending_and_payoff: cleanStr(b.ending_and_payoff, 1000) }
+        : {}),
+      ...(b.unresolved_questions_or_cliffhangers !== undefined
+        ? {
+            unresolved_questions_or_cliffhangers: cleanStr(
+              b.unresolved_questions_or_cliffhangers,
+              1000,
+            ),
+          }
+        : {}),
+    };
+  }
+
+  if (input.story_bible && typeof input.story_bible === 'object') {
+    const sb = input.story_bible;
+    draft.story_bible = {
+      ...draft.story_bible,
+      ...(sb.world_description !== undefined
+        ? { world_description: cleanStr(sb.world_description, 1500) }
+        : {}),
+      ...(sb.setting !== undefined ? { setting: cleanStr(sb.setting, 600) } : {}),
+      ...(Array.isArray(sb.rules_and_constraints)
+        ? {
+            rules_and_constraints: sb.rules_and_constraints
+              .slice(0, 12)
+              .map((s) => cleanStr(s, 300))
+              .filter(Boolean),
+          }
+        : {}),
+      ...(Array.isArray(sb.themes)
+        ? { themes: sb.themes.slice(0, 10).map((s) => cleanStr(s, 120)).filter(Boolean) }
+        : {}),
+      ...(Array.isArray(sb.continuity_notes)
+        ? {
+            continuity_notes: sb.continuity_notes
+              .slice(0, 12)
+              .map((s) => cleanStr(s, 350))
+              .filter(Boolean),
+          }
+        : {}),
+    };
+  }
+
+  if (Array.isArray(input.scene_outline)) {
+    const nextOutline: DevelopedSceneBeat[] = [];
+    for (const [idx, item] of input.scene_outline.slice(0, 24).entries()) {
+      if (!item || typeof item !== 'object') continue;
+      const rawCat =
+        typeof item.claim_category === 'string' ? item.claim_category.trim() : 'interpretation';
+      const cat: StoryClaimCategory = VALID_CLAIM_CATS.has(rawCat as StoryClaimCategory)
+        ? (rawCat as StoryClaimCategory)
+        : 'interpretation';
+      const { valid, removed } = filterValidRefs(item.source_reference_ids, validRefSet);
+      if (removed.length > 0) {
+        throw new StoryDevelopmentError(
+          `Scene beat ${idx + 1} references unknown dossier reference ID(s): ${removed.join(', ')}.`,
+          400,
+        );
+      }
+      nextOutline.push({
+        beat_number: Number.isFinite(Number(item.beat_number)) ? Number(item.beat_number) : idx + 1,
+        title: cleanStr(item.title, 160) || `Beat ${idx + 1}`,
+        duration_seconds: Math.max(3, Math.min(600, Math.round(Number(item.duration_seconds) || 12))),
+        location: cleanStr(item.location, 200),
+        mood: cleanStr(item.mood, 120),
+        emotional_beat: cleanStr(item.emotional_beat, 200),
+        curiosity_loop: cleanStr(item.curiosity_loop, 240),
+        visual_direction: cleanStr(item.visual_direction, 600),
+        narration_direction: cleanStr(item.narration_direction, 600),
+        summary: cleanStr(item.summary, 600),
+        claim_category: cat,
+        source_reference_ids: valid,
+      });
+    }
+    draft.scene_outline = nextOutline;
+  }
+
+  if (Array.isArray(input.proposed_claims)) {
+    const nextClaims: ProposedClaimDraft[] = [];
+    for (const item of input.proposed_claims.slice(0, 20)) {
+      if (!item || typeof item !== 'object') continue;
+      const claimText = cleanStr(item.claim_text, 1000);
+      if (!claimText) {
+        throw new StoryDevelopmentError('Proposed claim text cannot be empty.', 400);
+      }
+      const rawCat =
+        typeof item.claim_category === 'string' ? item.claim_category.trim() : 'hypothesis';
+      if (!VALID_CLAIM_CATS.has(rawCat as StoryClaimCategory)) {
+        throw new StoryDevelopmentError(
+          `Invalid claim_category "${rawCat}". Expected documented_fact, interpretation, hypothesis, or creative_addition.`,
+          400,
+        );
+      }
+      const cat = rawCat as StoryClaimCategory;
+      const { valid, removed } = filterValidRefs(item.reference_ids, validRefSet);
+      if (removed.length > 0) {
+        throw new StoryDevelopmentError(
+          `Proposed claim "${item.id || claimText.slice(0, 40)}" references unknown dossier reference ID(s): ${removed.join(', ')}.`,
+          400,
+        );
+      }
+      if (cat === 'documented_fact' && valid.length === 0) {
+        throw new StoryDevelopmentError(
+          `documented_fact claim "${item.id || claimText.slice(0, 40)}" must cite at least one valid linked reference ID.`,
+          400,
+        );
+      }
+      nextClaims.push({
+        id: cleanStr(item.id, 80) || `pclaim-${randomUUID().slice(0, 8)}`,
+        claim_text: claimText,
+        claim_category: cat,
+        reference_ids: cat === 'creative_addition' ? [] : valid,
+        rationale: cleanStr(item.rationale, 600),
+      });
+    }
+    draft.proposed_claims = nextClaims;
+  }
+
+  if (Array.isArray(input.flagged_items)) {
+    draft.flagged_items = input.flagged_items
+      .slice(0, 40)
+      .filter((f) => f && typeof f === 'object')
+      .map((f) => ({
+        section: cleanStr(f.section, 80) || 'claims',
+        text: cleanStr(f.text, 600),
+        reason: cleanStr(f.reason, 800),
+      }))
+      .filter((f) => f.text || f.reason);
+  }
+
+  if (Array.isArray(input.warnings)) {
+    draft.warnings = input.warnings
+      .slice(0, 30)
+      .map((w) => cleanStr(w, 600))
+      .filter(Boolean);
+  }
+
+  draft.review_status = 'draft';
+  draft.reviewed_by = null;
+  draft.reviewed_at = null;
+  draft.updated_at = now;
+  draft.refinement_history = [
+    ...draft.refinement_history,
+    {
+      id: `audit-${randomUUID().slice(0, 8)}`,
+      section: 'claims',
+      instructions:
+        cleanStr(input.auditNote, 600) || 'Manual epistemic claim audit applied to draft.',
+      timestamp: now,
+      actor: input.actor ? { userId: input.actor.userId, role: input.actor.role } : null,
+    },
+  ];
+  story.updated_at = now;
+  const saved = await store.saveStory(story);
+  return { story: saved, draft };
+}
+
 export async function applyStoryDevelopmentDraft(
   storyId: string,
   input: {
