@@ -15,10 +15,12 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
+import { StoryAiStudioTab } from './StoryAiStudioTab';
 
 type StoryClassification = 'fictional' | 'documented_real' | 'inspired_by_real_events';
 type StoryStructureType = 'standalone' | 'series';
@@ -237,6 +239,8 @@ interface StoryProject {
   approved_at: string | null;
   created_at: string;
   updated_at: string;
+  ai_development_draft?: unknown;
+  ai_script_draft?: unknown;
 }
 
 interface AvailableDossierOption {
@@ -246,7 +250,7 @@ interface AvailableDossierOption {
   references: Array<{ reference_id: string }>;
 }
 
-type StudioTab = 'brief' | 'bible' | 'characters' | 'episodes' | 'research' | 'review';
+type StudioTab = 'brief' | 'bible' | 'characters' | 'episodes' | 'research' | 'ai_studio' | 'review';
 
 interface StoryStudioPanelProps {
   canWrite: boolean;
@@ -1131,6 +1135,7 @@ export function StoryStudioPanel({
                   `Research & Integrity (${activeStory.research_integration.linked_dossier_ids.length})`,
                   BookOpenCheck,
                 ],
+                ['ai_studio', 'AI Studio', Sparkles],
                 ['review', 'Review & Approval', ShieldCheck],
               ] as const
             ).map(([key, label, Icon]) => (
@@ -2420,6 +2425,22 @@ export function StoryStudioPanel({
                 </form>
               )}
             </div>
+          )}
+
+          {/* AI STUDIO TAB */}
+          {activeTab === 'ai_studio' && (
+            <StoryAiStudioTab
+              storyId={activeStory.id}
+              storyClassification={activeStory.classification}
+              workflowStatus={activeStory.workflow_status}
+              canWrite={canWrite}
+              aiDevelopmentDraft={activeStory.ai_development_draft as never}
+              aiScriptDraft={activeStory.ai_script_draft as never}
+              apiFetch={apiFetch}
+              onStoryUpdated={(updated) => replaceStoryInList(updated as StoryProject)}
+              onNotice={onNotice}
+              onError={onError}
+            />
           )}
 
           {/* REVIEW & APPROVAL TAB */}

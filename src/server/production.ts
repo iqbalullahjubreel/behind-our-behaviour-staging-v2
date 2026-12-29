@@ -659,6 +659,7 @@ export async function createProductionFromStory(
     includeDialogue?: boolean;
     targetDurationSeconds?: number;
     providerPreference?: StoryLlmProviderPreference;
+    useScriptDraft?: boolean;
     actor?: ProductionActor | null;
   },
 ): Promise<ProductionPackage> {
@@ -720,37 +721,88 @@ export async function createProductionFromStory(
   const now = new Date().toISOString();
   const disclosure = getDisclosureForClassification(story.classification);
   const universe = buildStoryUniverseContext(story, episodeId);
-  const generated = await generateNarrativeScriptWithProvider({
-    universe,
-    controls,
-    providerPreference: options?.providerPreference ?? 'auto',
-    allowFallbackOnError: true,
-  });
 
-  const allText = generated.scenes
-    .map((s) => `${s.narration} ${s.dialogue.map((d) => d.line).join(' ')}`)
-    .join(' ');
-  const script: ProductionScript = {
-    revision: 1,
-    title: generated.title,
-    hook: generated.hook,
-    opening_beat: generated.opening_beat,
-    twist_or_revelation: generated.twist_or_revelation,
-    ending_payoff: generated.ending_payoff,
-    cliffhanger_or_cta: generated.cliffhanger_or_cta,
-    follow_up_opportunity: generated.follow_up_opportunity,
-    emotional_progression: generated.emotional_progression,
-    scenes: generated.scenes,
-    word_count: countWords(allText),
-    estimated_duration_seconds: generated.scenes.reduce((sum, s) => sum + s.duration_seconds, 0),
-    provider: generated.provider_id,
-    provider_name: generated.provider_name,
-    is_ai_generated: generated.is_ai_generated,
-    fallback_used: generated.fallback_used,
-    generation_note: generated.generation_note,
-    generated_at: now,
-    updated_at: now,
-  };
+  let script: ProductionScript;
+  if (options?.useScriptDraft && story.ai_script_draft) {
+    const draft = story.ai_script_draft;
+    const mappedScenes: ScriptScene[] = draft.scenes.map((s) => ({
+      scene_number: s.scene_number,
+      title: s.title,
+      duration_seconds: s.duration_seconds,
+      location: s.location,
+      camera_direction: s.camera_direction,
+      mood: s.mood,
+      emotional_beat: s.emotional_beat,
+      curiosity_loop: s.curiosity_loop,
+      narration_direction: s.narration_direction,
+      narration: s.narration,
+      dialogue: s.dialogue,
+      caption_text: s.caption_text,
+      visual_prompt: s.visual_prompt,
+      sfx_cue: s.sfx_cue,
+      character_ids: s.character_ids,
+      source_reference_ids: s.source_reference_ids,
+    }));
+    const draftText = mappedScenes
+      .map((s) => `${s.narration} ${s.dialogue.map((d) => d.line).join(' ')}`)
+      .join(' ');
+    script = {
+      revision: 1,
+      title: draft.title,
+      hook: draft.hook,
+      opening_beat: draft.opening_beat,
+      twist_or_revelation: draft.twist_or_revelation,
+      ending_payoff: draft.ending_payoff,
+      cliffhanger_or_cta: draft.cliffhanger_or_cta,
+      follow_up_opportunity: draft.follow_up_opportunity,
+      emotional_progression: draft.emotional_progression,
+      scenes: mappedScenes,
+      word_count: countWords(draftText),
+      estimated_duration_seconds: mappedScenes.reduce((sum, s) => sum + s.duration_seconds, 0),
+      provider: draft.provider,
+      provider_name: `AI Script Draft (${draft.model}, rev ${draft.revision})`,
+      is_ai_generated: true,
+      fallback_used: false,
+      generation_note: `Adopted from story AI Script Draft ${draft.id.slice(0, 8)} (${draft.review_status}).`,
+      generated_at: draft.generated_at,
+      updated_at: now,
+    };
+  } else {
+    if (options?.useScriptDraft && !story.ai_script_draft) {
+      throw new ProductionError('Story does not have an AI script draft to adopt.', 400);
+    }
+    const generated = await generateNarrativeScriptWithProvider({
+      universe,
+      controls,
+      providerPreference: options?.providerPreference ?? 'auto',
+      allowFallbackOnError: true,
+    });
+
+    const allText = generated.scenes
+      .map((s) => `${s.narration} ${s.dialogue.map((d) => d.line).join(' ')}`)
+      .join(' ');
+    script = {
+      revision: 1,
+      title: generated.title,
+      hook: generated.hook,
+      opening_beat: generated.opening_beat,
+      twist_or_revelation: generated.twist_or_revelation,
+      ending_payoff: generated.ending_payoff,
+      cliffhanger_or_cta: generated.cliffhanger_or_cta,
+      follow_up_opportunity: generated.follow_up_opportunity,
+      emotional_progression: generated.emotional_progression,
+      scenes: generated.scenes,
+      word_count: countWords(allText),
+      estimated_duration_seconds: generated.scenes.reduce((sum, s) => sum + s.duration_seconds, 0),
+      provider: generated.provider_id,
+      provider_name: generated.provider_name,
+      is_ai_generated: generated.is_ai_generated,
+      fallback_used: generated.fallback_used,
+      generation_note: generated.generation_note,
+      generated_at: now,
+      updated_at: now,
+    };
+  }
 
   const subs = buildSubtitles(script.scenes);
   const dims = getDimensionsForAspectRatio(aspectRatio, false);
@@ -1967,6 +2019,40 @@ export async function runProductionQC(
         : continuity.warnings.length > 0
           ? continuity.warnings.join(' ')
           : 'No character or episode continuity issues detected.',
+  });
+
+  // 11. Epistemic scene citation integrity (verify cited reference IDs belong to linked dossiers)
+  const validDossierRefIds = new Set<string>();
+  if (story) {
+    for (const d of story.research_integration.linked_dossiers) {
+      for (const refId of d.available_reference_ids) {
+        validDossierRefIds.add(refId);
+      }
+    }
+  }
+  const citedRefs = prod.script.scenes.flatMap((s) =>
+    (s.source_reference_ids ?? []).map((id) => ({ scene: s.scene_number, id })),
+  );
+  const invalidRefs = citedRefs.filter((r) => !validDossierRefIds.has(r.id));
+  const needsCitations = story && story.classification !== 'fictional';
+  checks.push({
+    id: 'scene_citations_valid',
+    label: 'Scene citation & source traceability',
+    status:
+      invalidRefs.length > 0
+        ? 'fail'
+        : needsCitations && citedRefs.length === 0
+          ? 'warn'
+          : 'pass',
+    blocking: invalidRefs.length > 0,
+    message:
+      invalidRefs.length > 0
+        ? `Fabricated or unlinked reference ID(s) found in script scenes: ${invalidRefs.map((r) => `S${r.scene}:${r.id}`).join(', ')}.`
+        : needsCitations && citedRefs.length === 0
+          ? 'Non-fictional story script has zero scene-level citation links; verify manually before publishing.'
+          : citedRefs.length > 0
+            ? `All ${citedRefs.length} scene citation reference(s) match linked research dossiers.`
+            : 'Fictional story requires no research dossier citations.',
   });
 
   const blockingFailures = checks.filter((c) => c.status === 'fail' && c.blocking).map((c) => c.message);

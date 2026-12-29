@@ -12,6 +12,7 @@ import {
   type MediaStorageMode,
 } from './mediaStorage.js';
 import { detectMediaToolchain } from './providers.js';
+import { redactSecretFromText } from './creativeEngine.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -156,7 +157,7 @@ export class ElevenLabsTtsProvider implements TtsNarrationProvider {
           status: 'error',
           providerId: this.id,
           providerName: this.name,
-          error: `ElevenLabs returned HTTP ${res.status}: ${body.slice(0, 200)}`,
+          error: `ElevenLabs returned HTTP ${res.status}: ${redactSecretFromText(body, apiKey).slice(0, 200)}`,
         };
       }
 
@@ -182,12 +183,13 @@ export class ElevenLabsTtsProvider implements TtsNarrationProvider {
         voiceUsed: voiceId,
       };
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'ElevenLabs synthesis failed.';
       return {
         ok: false,
         status: 'error',
         providerId: this.id,
         providerName: this.name,
-        error: err instanceof Error ? err.message : 'ElevenLabs synthesis failed.',
+        error: redactSecretFromText(rawMsg, apiKey).slice(0, 240),
       };
     }
   }
@@ -250,7 +252,7 @@ export class OpenAiTtsProvider implements TtsNarrationProvider {
           status: 'error',
           providerId: this.id,
           providerName: this.name,
-          error: `OpenAI TTS returned HTTP ${res.status}: ${body.slice(0, 200)}`,
+          error: `OpenAI TTS returned HTTP ${res.status}: ${redactSecretFromText(body, apiKey).slice(0, 200)}`,
         };
       }
 
@@ -276,12 +278,13 @@ export class OpenAiTtsProvider implements TtsNarrationProvider {
         voiceUsed: voice,
       };
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'OpenAI TTS synthesis failed.';
       return {
         ok: false,
         status: 'error',
         providerId: this.id,
         providerName: this.name,
-        error: err instanceof Error ? err.message : 'OpenAI TTS synthesis failed.',
+        error: redactSecretFromText(rawMsg, apiKey).slice(0, 240),
       };
     }
   }

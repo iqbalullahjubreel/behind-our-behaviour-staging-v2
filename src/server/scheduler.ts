@@ -3,8 +3,12 @@ import { isServerlessRuntime } from './config.js';
 import { logEvent } from './logger.js';
 import { AspectRatio, BgmPreset, WatermarkPosition } from './media.js';
 import { ProductionActor, runEndToEndProductionPipeline } from './production.js';
-import { getStoryProject } from './stories.js';
+import { buildContinuityReport, getStoryProject } from './stories.js';
 import { buildAnalyticsSummaryReport } from './analytics.js';
+import { analyzeAudienceFeedbackWithAi } from './analyticsAgent.js';
+import { extractCreatorPatternsWithAi } from './creatorIntelligence.js';
+import { developStoryWithAi } from './storyDevelopmentAgent.js';
+import { generateScriptDraftWithAi } from './scriptAgent.js';
 import { enqueueBackgroundJob } from './jobs.js';
 import {
   getInMemoryStorageRepository,
@@ -15,7 +19,12 @@ import {
 export type WorkflowActionType =
   | 'production_pipeline'
   | 'research_evaluate'
-  | 'analytics_digest';
+  | 'analytics_digest'
+  | 'story_develop'
+  | 'script_plan'
+  | 'analytics_analyze'
+  | 'creator_patterns'
+  | 'autonomous_story_briefing';
 
 export type WorkflowRunStatus = 'queued' | 'running' | 'completed' | 'failed';
 
@@ -33,6 +42,9 @@ export interface WorkflowRun {
   last_error: string | null;
   result_production_id: string | null;
   result_summary: Record<string, unknown> | null;
+  completed_stages?: string[];
+  resume_from_stage?: string | null;
+  paused_for_human_review?: boolean;
   created_by: ProductionActor;
   created_at: string;
   started_at: string | null;
@@ -79,7 +91,27 @@ const VALID_ACTIONS: ReadonlySet<WorkflowActionType> = new Set([
   'production_pipeline',
   'research_evaluate',
   'analytics_digest',
+  'story_develop',
+  'script_plan',
+  'analytics_analyze',
+  'creator_patterns',
+  'autonomous_story_briefing',
 ]);
+
+const STORY_TARGET_ACTIONS: ReadonlySet<WorkflowActionType> = new Set([
+  'production_pipeline',
+  'story_develop',
+  'script_plan',
+  'autonomous_story_briefing',
+]);
+
+const BRIEFING_STAGES = [
+  'verify_story',
+  'story_develop',
+  'script_plan',
+  'continuity_check',
+  'awaiting_human_review',
+] as const;
 
 const schedulesById = new Map<string, WorkflowSchedule>();
 const runsById = new Map<string, WorkflowRun>();
@@ -140,6 +172,155 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
         run.created_by,
       );
       run.result_summary = { jobId: job.id, operation: job.operation, contentId: job.contentId };
+    } else if (run.action === 'story_develop') {
+      run.stage = 'story_develop';
+      run.percent = 30;
+      run.message = 'Running AI Story Development Agent...';
+      persistWorkflowRun(run);
+      const { draft: dev } = await developStoryWithAi(run.target_id, { actor: run.created_by });
+      run.completed_stages = Array.from(new Set([...(run.completed_stages ?? []), 'story_develop']));
+      run.paused_for_human_review = true;
+      run.result_summary = {
+        storyId: run.target_id,
+        draftId: dev.id,
+        reviewStatus: dev.review_status,
+        flaggedItems: dev.flagged_items.length,
+        originalityVerified: dev.originality_check.is_original,
+        pausedForHumanReview: true,
+      };
+    } else if (run.action === 'script_plan') {
+      run.stage = 'script_plan';
+      run.percent = 35;
+      run.message = 'Running pre-approval AI Script & Scene Planner...';
+      persistWorkflowRun(run);
+      const { scriptDraft: script } = await generateScriptDraftWithAi(run.target_id, {
+        episodeId: scheduleOptions?.episodeId ?? null,
+        actor: run.created_by,
+      });
+      run.completed_stages = Array.from(new Set([...(run.completed_stages ?? []), 'script_plan']));
+      run.paused_for_human_review = true;
+      run.result_summary = {
+        storyId: run.target_id,
+        scriptDraftId: script.id,
+        sceneCount: script.scenes.length,
+        reviewStatus: script.review_status,
+        originalityVerified: script.originality_check.is_original,
+        pausedForHumanReview: true,
+      };
+    } else if (run.action === 'analytics_analyze') {
+      run.stage = 'analytics_analyze';
+      run.percent = 40;
+      run.message = 'Analyzing real audience feedback with Gemini...';
+      persistWorkflowRun(run);
+      const report = await analyzeAudienceFeedbackWithAi({ actor: run.created_by });
+      run.completed_stages = Array.from(new Set([...(run.completed_stages ?? []), 'analytics_analyze']));
+      run.result_summary = {
+        reportId: report.id,
+        diagnosesCount: report.retention_diagnoses.length,
+        followUpAnglesCount: report.follow_up_story_angles.length,
+        limitationsCount: report.evidence_limitations.length,
+        persistence: 'in-memory',
+      };
+    } else if (run.action === 'creator_patterns') {
+      run.stage = 'creator_patterns';
+      run.percent = 40;
+      run.message = 'Extracting original storytelling patterns from creator studies...';
+      persistWorkflowRun(run);
+      const report = await extractCreatorPatternsWithAi({ actor: run.created_by });
+      run.completed_stages = Array.from(new Set([...(run.completed_stages ?? []), 'creator_patterns']));
+      run.result_summary = {
+        reportId: report.id,
+        patternsExtracted: report.patterns.length,
+        studiesAnalyzed: report.analyzed_study_ids.length,
+        persistence: 'in-memory',
+      };
+    } else if (run.action === 'autonomous_story_briefing') {
+      const done = new Set(run.completed_stages ?? []);
+      const markDone = (stage: string, percent: number, message: string) => {
+        done.add(stage);
+        run.completed_stages = Array.from(done);
+        run.resume_from_stage = null;
+        run.percent = percent;
+        run.message = message;
+        persistWorkflowRun(run);
+      };
+
+      const summary: Record<string, unknown> = {
+        ...(run.result_summary ?? {}),
+        storyId: run.target_id,
+      };
+
+      if (!done.has('verify_story')) {
+        run.stage = 'verify_story';
+        run.resume_from_stage = 'verify_story';
+        run.percent = 10;
+        run.message = 'Verifying story record and dossier linkage...';
+        persistWorkflowRun(run);
+        const story = await getStoryProject(run.target_id);
+        summary.storyTitle = story.title;
+        summary.linkedDossiers = story.research_integration.linked_dossiers.length;
+        run.result_summary = summary;
+        markDone('verify_story', 20, `Verified story "${story.title}".`);
+      }
+
+      if (!done.has('story_develop')) {
+        run.stage = 'story_develop';
+        run.resume_from_stage = 'story_develop';
+        run.percent = 30;
+        run.message = 'Stage 2/5: Developing narrative proposal with AI...';
+        persistWorkflowRun(run);
+        const { draft: dev } = await developStoryWithAi(run.target_id, { actor: run.created_by });
+        summary.developmentDraftId = dev.id;
+        summary.developmentReviewStatus = dev.review_status;
+        summary.flaggedItems = dev.flagged_items.length;
+        summary.developmentOriginalityVerified = dev.originality_check.is_original;
+        run.result_summary = summary;
+        markDone('story_develop', 50, 'Completed AI story development draft.');
+      }
+
+      if (!done.has('script_plan')) {
+        run.stage = 'script_plan';
+        run.resume_from_stage = 'script_plan';
+        run.percent = 60;
+        run.message = 'Stage 3/5: Generating pre-approval script & scene plan...';
+        persistWorkflowRun(run);
+        const { scriptDraft: script } = await generateScriptDraftWithAi(run.target_id, {
+          episodeId: scheduleOptions?.episodeId ?? null,
+          actor: run.created_by,
+        });
+        summary.scriptDraftId = script.id;
+        summary.sceneCount = script.scenes.length;
+        summary.scriptReviewStatus = script.review_status;
+        summary.scriptOriginalityVerified = script.originality_check.is_original;
+        run.result_summary = summary;
+        markDone('script_plan', 80, `Generated ${script.scenes.length}-scene draft script.`);
+      }
+
+      if (!done.has('continuity_check')) {
+        run.stage = 'continuity_check';
+        run.resume_from_stage = 'continuity_check';
+        run.percent = 90;
+        run.message = 'Stage 4/5: Running character & episode continuity check...';
+        persistWorkflowRun(run);
+        const refreshed = await getStoryProject(run.target_id);
+        const continuity = buildContinuityReport(refreshed);
+        summary.continuityIssues = continuity.issues;
+        summary.continuityWarnings = continuity.warnings;
+        run.result_summary = summary;
+        markDone('continuity_check', 95, 'Completed continuity check.');
+      }
+
+      // Strictly pause before human approval and publishing; never auto-approve or auto-publish.
+      done.add('awaiting_human_review');
+      run.completed_stages = Array.from(done);
+      run.resume_from_stage = null;
+      run.paused_for_human_review = true;
+      summary.pausedForHumanReview = true;
+      summary.autoApproved = false;
+      summary.autoPublished = false;
+      summary.nextHumanAction =
+        'Review AI Story Development and Script Drafts in Story Studio, selectively apply sections, and complete ADMIN approval before rendering or publishing.';
+      run.result_summary = summary;
     } else {
       const summary = buildAnalyticsSummaryReport();
       run.result_summary = {
@@ -150,9 +331,11 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
     }
 
     run.status = 'completed';
-    run.stage = 'completed';
+    run.stage = run.paused_for_human_review ? 'awaiting_human_review' : 'completed';
     run.percent = 100;
-    run.message = `Completed ${run.action}.`;
+    run.message = run.paused_for_human_review
+      ? `Completed ${run.action} — paused for human review before approval/publishing.`
+      : `Completed ${run.action}.`;
     run.completed_at = new Date().toISOString();
     run.last_error = null;
     persistWorkflowRun(run);
@@ -174,8 +357,8 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
 
     logEvent({
       category: 'schedule',
-      message: `Workflow run ${run.id.slice(0, 8)} (${run.action}) completed.`,
-      storyId: run.action === 'production_pipeline' ? run.target_id : null,
+      message: `Workflow run ${run.id.slice(0, 8)} (${run.action}) completed${run.paused_for_human_review ? ' (paused for human review)' : ''}.`,
+      storyId: STORY_TARGET_ACTIONS.has(run.action) ? run.target_id : null,
       productionId: run.result_production_id,
       actor: run.created_by,
     });
@@ -183,12 +366,17 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
     const msg = err instanceof Error ? err.message : String(err);
     run.last_error = msg;
 
-    // Only retry unexpected errors; validation / eligibility errors fail immediately
+    // Only retry unexpected/transient errors; validation, eligibility, missing keys, or empty data fail immediately
+    const lower = msg.toLowerCase();
     const nonRetryable =
-      msg.toLowerCase().includes('not eligible') ||
-      msg.toLowerCase().includes('not found') ||
-      msg.toLowerCase().includes('forbidden') ||
-      msg.toLowerCase().includes('invalid');
+      lower.includes('not eligible') ||
+      lower.includes('not found') ||
+      lower.includes('forbidden') ||
+      lower.includes('invalid') ||
+      lower.includes('not configured') ||
+      lower.includes('gemini_api_key') ||
+      lower.includes('no real analytics') ||
+      lower.includes('no creator reference');
 
     if (!nonRetryable && run.retry_count < run.max_retries) {
       run.retry_count += 1;
@@ -242,14 +430,14 @@ export async function enqueueWorkflowRun(input: {
   const actionRaw = typeof input.action === 'string' ? input.action.trim() : '';
   if (!VALID_ACTIONS.has(actionRaw as WorkflowActionType)) {
     throw new SchedulerError(
-      'Invalid workflow action. Expected production_pipeline, research_evaluate, or analytics_digest.',
+      `Invalid workflow action. Expected one of: ${Array.from(VALID_ACTIONS).join(', ')}.`,
       400,
     );
   }
   const action = actionRaw as WorkflowActionType;
   const targetId = typeof input.targetId === 'string' ? input.targetId.trim() : '';
 
-  if (action === 'production_pipeline') {
+  if (STORY_TARGET_ACTIONS.has(action)) {
     if (!targetId) throw new SchedulerError('targetId (storyId) is required.', 400);
     // Validate story existence up front
     try {
@@ -279,6 +467,9 @@ export async function enqueueWorkflowRun(input: {
     last_error: null,
     result_production_id: null,
     result_summary: null,
+    completed_stages: [],
+    resume_from_stage: null,
+    paused_for_human_review: false,
     created_by: { userId: input.actor.userId, role: input.actor.role },
     created_at: now,
     started_at: null,
@@ -311,12 +502,16 @@ export async function retryWorkflowRun(runId: string, actor: ProductionActor): P
   }
 
   const candidate = structuredClone(existing);
+  const completedCount = candidate.completed_stages?.length ?? 0;
   candidate.status = 'queued';
-  candidate.stage = 'queued';
-  candidate.percent = 0;
+  candidate.stage = candidate.resume_from_stage ? `resuming_${candidate.resume_from_stage}` : 'queued';
+  candidate.percent = completedCount > 0 ? Math.min(90, completedCount * 20) : 0;
   candidate.retry_count += 1;
   candidate.completed_at = null;
-  candidate.message = `Manual retry queued by ${actor.userId}.`;
+  candidate.message =
+    completedCount > 0
+      ? `Manual retry queued by ${actor.userId} (resuming after ${completedCount} completed stage(s)).`
+      : `Manual retry queued by ${actor.userId}.`;
   await getStorageRepository().saveWorkflowRun(structuredClone(candidate));
   Object.assign(existing, candidate);
 
@@ -351,7 +546,7 @@ export function createWorkflowSchedule(input: {
   const actionRaw = typeof input.action === 'string' ? input.action.trim() : '';
   if (!VALID_ACTIONS.has(actionRaw as WorkflowActionType)) {
     throw new SchedulerError(
-      'Invalid schedule action. Expected production_pipeline, research_evaluate, or analytics_digest.',
+      `Invalid schedule action. Expected one of: ${Array.from(VALID_ACTIONS).join(', ')}.`,
       400,
     );
   }
@@ -733,6 +928,84 @@ if (!isServerlessRuntime()) {
     }
   }, 30_000);
   scheduleTick.unref();
+}
+
+export function getOrchestrationCapabilities(): {
+  actions: Array<{
+    action: WorkflowActionType;
+    requires_story_id: boolean;
+    stages: string[];
+    pauses_for_human_review: boolean;
+    description: string;
+  }>;
+  auto_approve_enabled: false;
+  auto_publish_enabled: false;
+  persistence: string;
+} {
+  return {
+    actions: [
+      {
+        action: 'autonomous_story_briefing',
+        requires_story_id: true,
+        stages: [...BRIEFING_STAGES],
+        pauses_for_human_review: true,
+        description:
+          'Checkpointed end-to-end story briefing: verify story, develop AI narrative proposal, generate pre-approval script & scene plan, run continuity check, and pause strictly for human review.',
+      },
+      {
+        action: 'story_develop',
+        requires_story_id: true,
+        stages: ['story_develop'],
+        pauses_for_human_review: true,
+        description: 'Run the AI Story Development Agent on a story and save a reviewable proposal.',
+      },
+      {
+        action: 'script_plan',
+        requires_story_id: true,
+        stages: ['script_plan'],
+        pauses_for_human_review: true,
+        description: 'Generate a pre-approval AI script and scene plan without bypassing ADMIN approval.',
+      },
+      {
+        action: 'production_pipeline',
+        requires_story_id: true,
+        stages: ['script', 'audio', 'visuals', 'render', 'qc'],
+        pauses_for_human_review: true,
+        description: 'Run media production pipeline on an ADMIN-approved story.',
+      },
+      {
+        action: 'analytics_analyze',
+        requires_story_id: false,
+        stages: ['analytics_analyze'],
+        pauses_for_human_review: false,
+        description: 'Analyze recorded real performance snapshots and audience comments with Gemini.',
+      },
+      {
+        action: 'creator_patterns',
+        requires_story_id: false,
+        stages: ['creator_patterns'],
+        pauses_for_human_review: false,
+        description: 'Extract original storytelling craft patterns from stored creator reference studies.',
+      },
+      {
+        action: 'research_evaluate',
+        requires_story_id: false,
+        stages: ['research_evaluate'],
+        pauses_for_human_review: false,
+        description: 'Enqueue deterministic research evaluation background job.',
+      },
+      {
+        action: 'analytics_digest',
+        requires_story_id: false,
+        stages: ['analytics_digest'],
+        pauses_for_human_review: false,
+        description: 'Compute deterministic analytics digest from recorded snapshots.',
+      },
+    ],
+    auto_approve_enabled: false,
+    auto_publish_enabled: false,
+    persistence: 'repository (workflow_runs & workflow_schedules)',
+  };
 }
 
 export function resetSchedulerForTests(): void {

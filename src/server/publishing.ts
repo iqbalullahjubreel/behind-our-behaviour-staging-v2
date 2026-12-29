@@ -460,6 +460,49 @@ export function clearPublishingCacheForRestart(): void {
   publishRecordsById.clear();
 }
 
+export interface PublishingPlatformReadiness {
+  platform: PublishingPlatform;
+  manual_kit_ready: true;
+  credentials_configured: boolean;
+  live_api_activated: false;
+  missing_env_vars: string[];
+  status: 'manual_kit_only' | 'credentials_present_staging_blocked';
+  note: string;
+}
+
+export function getPublishingReadinessSummary(
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  human_approval_required: true;
+  auto_publish_enabled: false;
+  platforms: PublishingPlatformReadiness[];
+} {
+  const statuses = getPublishingAdapterStatuses(env);
+  const platforms: PublishingPlatformReadiness[] = (
+    ['youtube', 'tiktok', 'instagram', 'facebook', 'x'] as PublishingPlatform[]
+  ).map((platform) => {
+    const adapter = statuses[platform];
+    const configured = Boolean(adapter?.credentialsConfigured);
+    const missing = adapter?.missingEnvVars ?? [];
+    return {
+      platform,
+      manual_kit_ready: true,
+      credentials_configured: configured,
+      live_api_activated: false,
+      missing_env_vars: missing,
+      status: configured ? 'credentials_present_staging_blocked' : 'manual_kit_only',
+      note: configured
+        ? `Credentials detected for ${platform.toUpperCase()}, but automated live upload API client is intentionally disabled in staging. Use manual-upload kit and confirm live URL.`
+        : `Missing ${missing.join(', ') || 'API credentials'}. Manual-upload kit (caption, disclosure, hashtags, checklist) is ready for human upload.`,
+    };
+  });
+  return {
+    human_approval_required: true,
+    auto_publish_enabled: false,
+    platforms,
+  };
+}
+
 export function resetPublishingForTests(): void {
   publishRecordsById.clear();
   const mem = getInMemoryStorageRepository();

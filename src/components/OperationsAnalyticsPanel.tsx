@@ -12,6 +12,7 @@ import {
   ScrollText,
   Trash2,
 } from 'lucide-react';
+import { CreatorAndAiInsightsSection } from './CreatorAndAiInsightsSection';
 
 interface AnalyticsSummary {
   total_snapshots: number;
@@ -52,6 +53,9 @@ interface WorkflowRun {
   max_retries: number;
   last_error: string | null;
   result_production_id: string | null;
+  completed_stages?: string[];
+  resume_from_stage?: string | null;
+  paused_for_human_review?: boolean;
   created_at: string;
 }
 
@@ -139,7 +143,16 @@ export function OperationsAnalyticsPanel({
 
   // Schedule form
   const [schedName, setSchedName] = useState('');
-  const [schedAction, setSchedAction] = useState<'analytics_digest' | 'production_pipeline' | 'research_evaluate'>('analytics_digest');
+  const [schedAction, setSchedAction] = useState<
+    | 'analytics_digest'
+    | 'production_pipeline'
+    | 'research_evaluate'
+    | 'autonomous_story_briefing'
+    | 'story_develop'
+    | 'script_plan'
+    | 'analytics_analyze'
+    | 'creator_patterns'
+  >('analytics_digest');
   const [schedTarget, setSchedTarget] = useState('');
   const [schedInterval, setSchedInterval] = useState('60');
 
@@ -624,6 +637,11 @@ export function OperationsAnalyticsPanel({
                   className="rounded border border-stone-300 bg-white px-2 py-1.5 text-xs"
                 >
                   <option value="analytics_digest">Analytics Digest</option>
+                  <option value="analytics_analyze">AI Audience Feedback Analysis</option>
+                  <option value="creator_patterns">Creator Intelligence Pattern Extraction</option>
+                  <option value="autonomous_story_briefing">Autonomous Story Briefing (Pauses for Review)</option>
+                  <option value="story_develop">AI Story Development</option>
+                  <option value="script_plan">Pre-Approval AI Script Plan</option>
                   <option value="production_pipeline">Production Pipeline</option>
                   <option value="research_evaluate">Research Evaluate</option>
                 </select>
@@ -726,7 +744,7 @@ export function OperationsAnalyticsPanel({
                         style={{ width: `${r.percent}%` }}
                       />
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-stone-600">
+                    <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-stone-600">
                       <span>{r.message}</span>
                       {r.status === 'failed' && canCreateJobs && (
                         <button
@@ -735,10 +753,27 @@ export function OperationsAnalyticsPanel({
                           className="inline-flex items-center gap-1 rounded border border-stone-300 bg-white px-2 py-0.5 text-[10px] font-medium text-stone-800"
                         >
                           <RotateCcw className="h-3 w-3" />
-                          Retry
+                          {r.completed_stages && r.completed_stages.length > 0 ? 'Resume' : 'Retry'}
                         </button>
                       )}
                     </div>
+                    {(r.paused_for_human_review || (r.completed_stages && r.completed_stages.length > 0)) && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {r.completed_stages?.map((st) => (
+                          <span
+                            key={st}
+                            className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] text-emerald-800"
+                          >
+                            ✓ {st}
+                          </span>
+                        ))}
+                        {r.paused_for_human_review && (
+                          <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                            Paused for human review
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -882,6 +917,14 @@ export function OperationsAnalyticsPanel({
           </div>
         </div>
       </section>
+
+      <CreatorAndAiInsightsSection
+        apiFetch={apiFetch}
+        canWriteAnalytics={canWriteAnalytics}
+        canWriteStories={canManageSchedules || canCreateJobs}
+        onNotice={onNotice}
+        onError={onError}
+      />
     </div>
   );
 }

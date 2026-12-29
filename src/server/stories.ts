@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { StoryUniverseContext } from './creativeEngine.js';
 import { resolveCanonicalResearchTopic, type ResearchDossier } from './dossier.js';
+import type { AiScriptDraft } from './scriptAgent.js';
 import { store } from './store.js';
+import type { AiStoryDevelopmentDraft } from './storyDevelopmentAgent.js';
 
 export type StoryClassification =
   | 'fictional'
@@ -325,6 +327,8 @@ export interface StoryProject {
   episodes: StoryEpisode[];
   brief: StoryBrief;
   research_integration: StoryResearchIntegration;
+  ai_development_draft?: AiStoryDevelopmentDraft | null;
+  ai_script_draft?: AiScriptDraft | null;
   review_history: StoryReviewEntry[];
   created_by: StoryActor | null;
   approved_by: StoryActor | null;
@@ -483,7 +487,7 @@ function computeScriptProductionEligible(story: {
   return true;
 }
 
-function recordContentRevisionAndInvalidateApproval(
+export function recordContentRevisionAndInvalidateApproval(
   story: StoryProject,
   reason: string,
   now: string,
@@ -519,7 +523,7 @@ function recomputeEpisodeLinks(episodes: StoryEpisode[]): StoryEpisode[] {
   }));
 }
 
-function evaluateStoryClaim(
+export function evaluateStoryClaim(
   classification: StoryClassification,
   linkedDossiers: LinkedDossierSummary[],
   input: {
@@ -668,7 +672,7 @@ function evaluateStoryClaim(
   };
 }
 
-function refreshStoryDerivedFields(story: StoryProject): StoryProject {
+export function refreshStoryDerivedFields(story: StoryProject): StoryProject {
   story.brief.classification = story.classification;
   story.episodes = recomputeEpisodeLinks(story.episodes);
   story.research_integration.factual_claims = story.research_integration.factual_claims.map(

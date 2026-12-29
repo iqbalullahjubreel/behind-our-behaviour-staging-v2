@@ -113,6 +113,7 @@ import {
   confirmManualUpload,
   createPublishAttempt,
   getPublishHistory,
+  getPublishingReadinessSummary,
   listPublishRecords,
   retryPublishRecord,
 } from './src/server/publishing.js';
@@ -131,10 +132,39 @@ import {
   recordAnalyticsSnapshot,
 } from './src/server/analytics.js';
 import {
+  AnalyticsAgentError,
+  analyzeAudienceFeedbackWithAi,
+  listAiAnalyticsReports,
+} from './src/server/analyticsAgent.js';
+import {
+  CreatorIntelligenceError,
+  addCreatorReferenceStudy,
+  checkTextOriginalityAgainstStudies,
+  deleteCreatorReferenceStudy,
+  extractCreatorPatternsWithAi,
+  getCreatorIntelligenceSnapshot,
+} from './src/server/creatorIntelligence.js';
+import {
+  StoryDevelopmentError,
+  applyStoryDevelopmentDraft,
+  developStoryWithAi,
+  discardStoryDevelopmentDraft,
+  refineStoryDevelopmentDraft,
+  reviewStoryDevelopmentDraft,
+} from './src/server/storyDevelopmentAgent.js';
+import {
+  ScriptAgentError,
+  discardScriptDraft,
+  generateScriptDraftWithAi,
+  refineScriptSceneWithAi,
+  reviewScriptDraft,
+} from './src/server/scriptAgent.js';
+import {
   SchedulerError,
   createWorkflowScheduleDurable,
   deleteWorkflowScheduleDurable,
   enqueueWorkflowRun,
+  getOrchestrationCapabilities,
   getWorkflowRun,
   listWorkflowRuns,
   listWorkflowSchedules,
@@ -1122,6 +1152,364 @@ export function createApp(options?: {
     },
   );
 
+  // AI Story Development Agent & Selective Application (Capabilities 1 & 2)
+  app.post(
+    '/api/stories/:storyId/develop',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, draft } = await developStoryWithAi(req.params.storyId, {
+          tone: body.tone,
+          pacing: body.pacing,
+          style: body.style,
+          creatorDirection: body.creatorDirection,
+          patternIds: body.patternIds,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.status(200).json({
+          draft,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof StoryDevelopmentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to develop story with AI';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/stories/:storyId/develop/refine',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, draft } = await refineStoryDevelopmentDraft(req.params.storyId, {
+          section: body.section,
+          instructions: body.instructions,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.json({
+          draft,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof StoryDevelopmentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to refine AI story draft';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/stories/:storyId/develop/review',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, draft } = await reviewStoryDevelopmentDraft(req.params.storyId, {
+          status: body.status,
+          reviewNotes: body.reviewNotes,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.json({
+          draft,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof StoryDevelopmentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to review AI story draft';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/stories/:storyId/develop/apply',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const result = await applyStoryDevelopmentDraft(req.params.storyId, {
+          sections: body.sections,
+          acknowledgeDraftAi: body.acknowledgeDraftAi,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.json({
+          ...result,
+          story: { ...result.story, continuity_report: buildContinuityReport(result.story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof StoryDevelopmentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to apply AI story draft';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/stories/:storyId/develop',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const story = await discardStoryDevelopmentDraft(req.params.storyId);
+        return res.json({
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof StoryDevelopmentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to discard AI story draft';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  // Pre-approval AI Script & Scene Planning (Capability 3)
+  app.post(
+    '/api/stories/:storyId/script-draft',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, scriptDraft } = await generateScriptDraftWithAi(req.params.storyId, {
+          episodeId: typeof body.episodeId === 'string' ? body.episodeId : null,
+          tone: body.tone,
+          pacing: body.pacing,
+          style: body.style,
+          targetDurationSeconds: body.targetDurationSeconds,
+          includeDialogue: body.includeDialogue,
+          patternIds: body.patternIds,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.status(200).json({
+          scriptDraft,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof ScriptAgentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to generate AI script draft';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/stories/:storyId/script-draft/scenes/:sceneNumber/refine',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const sceneNumber = Number(req.params.sceneNumber);
+        if (!Number.isInteger(sceneNumber) || sceneNumber < 1) {
+          return res.status(400).json({ error: 'sceneNumber must be a positive integer.' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, scriptDraft } = await refineScriptSceneWithAi(
+          req.params.storyId,
+          sceneNumber,
+          {
+            instructions: body.instructions,
+            actor: { userId: req.auth.user.id, role: req.auth.user.role },
+          },
+        );
+        return res.json({
+          scriptDraft,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof ScriptAgentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to refine script scene';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/stories/:storyId/script-draft/review',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, scriptDraft } = await reviewScriptDraft(req.params.storyId, {
+          status: body.status,
+          reviewNotes: body.reviewNotes,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.json({
+          scriptDraft,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof ScriptAgentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to review script draft';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/stories/:storyId/script-draft',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const story = await discardScriptDraft(req.params.storyId);
+        return res.json({
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        if (error instanceof ScriptAgentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to discard script draft';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  // Creator Intelligence: learn original storytelling patterns without copying (Capability 9)
+  app.get(
+    '/api/creator-intelligence',
+    requireAuth,
+    requirePermission('stories:read'),
+    (_req, res) => {
+      return res.json(getCreatorIntelligenceSnapshot());
+    },
+  );
+
+  app.post(
+    '/api/creator-intelligence/studies',
+    requireAuth,
+    requirePermission('stories:write'),
+    (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const study = addCreatorReferenceStudy({
+          ...body,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.status(201).json({ study, persistence: 'in-memory' });
+      } catch (error) {
+        if (error instanceof CreatorIntelligenceError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to add creator reference study';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/creator-intelligence/studies/:studyId',
+    requireAuth,
+    requirePermission('stories:write'),
+    (req, res) => {
+      const deleted = deleteCreatorReferenceStudy(req.params.studyId);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Creator reference study not found.' });
+      }
+      return res.json({ deleted: true, id: req.params.studyId });
+    },
+  );
+
+  app.post(
+    '/api/creator-intelligence/analyze',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const report = await extractCreatorPatternsWithAi({
+          studyIds: Array.isArray(body.studyIds) ? body.studyIds.map(String) : undefined,
+          focus: typeof body.focus === 'string' ? body.focus : undefined,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.status(200).json({ report, snapshot: getCreatorIntelligenceSnapshot() });
+      } catch (error) {
+        if (error instanceof CreatorIntelligenceError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to extract creator patterns';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/creator-intelligence/check-originality',
+    requireAuth,
+    requirePermission('stories:read'),
+    (req, res) => {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const text = typeof body.text === 'string' ? body.text : '';
+      if (!text.trim()) {
+        return res.status(400).json({ error: 'text is required for originality checking.' });
+      }
+      const result = checkTextOriginalityAgainstStudies(text);
+      return res.json(result);
+    },
+  );
+
   app.get('/api/admin/users', requireAuth, requirePermission('admin:read'), async (_req, res) => {
     try {
       const users = authProvider.listUsers ? await authProvider.listUsers() : [];
@@ -1387,6 +1775,7 @@ export function createApp(options?: {
         targetDurationSeconds:
           body.targetDurationSeconds !== undefined ? Number(body.targetDurationSeconds) : undefined,
         providerPreference: body.providerPreference,
+        useScriptDraft: typeof body.useScriptDraft === 'boolean' ? body.useScriptDraft : undefined,
         actor,
       });
       return res.status(201).json(created);
@@ -1943,6 +2332,15 @@ export function createApp(options?: {
   });
 
   app.get(
+    '/api/publishing/readiness',
+    requireAuth,
+    requirePermission('production:read'),
+    (_req, res) => {
+      return res.json(getPublishingReadinessSummary());
+    },
+  );
+
+  app.get(
     '/api/publishing/:publishId/history',
     requireAuth,
     requirePermission('production:read'),
@@ -2046,8 +2444,47 @@ export function createApp(options?: {
       summary: buildAnalyticsSummaryReport(),
       snapshots: listAnalyticsSnapshots(),
       comments: listAudienceComments(),
+      ai_reports: listAiAnalyticsReports(),
+      persistence: 'in-memory',
     });
   });
+
+  app.get(
+    '/api/analytics/ai-insights',
+    requireAuth,
+    requirePermission('analytics:read'),
+    (_req, res) => {
+      return res.json({
+        reports: listAiAnalyticsReports(),
+        persistence: 'in-memory',
+      });
+    },
+  );
+
+  app.post(
+    '/api/analytics/ai-insights',
+    requireAuth,
+    requirePermission('analytics:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const report = await analyzeAudienceFeedbackWithAi({
+          focus: typeof body.focus === 'string' ? body.focus : undefined,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.status(200).json({ report, reports: listAiAnalyticsReports() });
+      } catch (error) {
+        if (error instanceof AnalyticsAgentError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to analyze audience feedback';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   app.post(
     '/api/analytics/snapshots',
@@ -2137,6 +2574,15 @@ export function createApp(options?: {
   );
 
   // Stage 12: Workflow runs, scheduling, retries & recovery
+  app.get(
+    '/api/orchestration/capabilities',
+    requireAuth,
+    requirePermission('jobs:read'),
+    (_req, res) => {
+      return res.json(getOrchestrationCapabilities());
+    },
+  );
+
   app.get('/api/workflows/runs', requireAuth, requirePermission('jobs:read'), (req, res) => {
     const parsed = Number(req.query.limit);
     const limit = Number.isInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : 30;

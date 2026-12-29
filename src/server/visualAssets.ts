@@ -14,6 +14,7 @@ import {
   type MediaStorageMode,
 } from './mediaStorage.js';
 import { validateExternalApiBaseUrl } from './providers.js';
+import { redactSecretFromText } from './creativeEngine.js';
 import { getStorageRepository } from './repository.js';
 
 export type VisualAssetSource = 'ai_generated' | 'local_illustration' | 'placeholder_card';
@@ -391,7 +392,9 @@ export class OpenAiCompatibleImageProvider implements ImageGenerationProvider {
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`Image generation API returned HTTP ${res.status}: ${text.slice(0, 200)}`);
+      throw new Error(
+        `Image generation API returned HTTP ${res.status}: ${redactSecretFromText(text, apiKey).slice(0, 200)}`,
+      );
     }
     const json = (await res.json()) as { data?: Array<{ b64_json?: string }> };
     const b64 = json.data?.[0]?.b64_json;
@@ -527,7 +530,8 @@ export async function generateSceneVisualWithMeta(
       providerError: null,
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'External image generation failed.';
+    const rawMessage = err instanceof Error ? err.message : 'External image generation failed.';
+    const message = redactSecretFromText(rawMessage, env.IMAGE_GEN_API_KEY).slice(0, 240);
     if (!allowFallback) {
       throw new Error(message);
     }

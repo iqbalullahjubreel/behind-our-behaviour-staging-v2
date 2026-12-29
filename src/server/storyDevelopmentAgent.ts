@@ -1,0 +1,1015 @@
+import { randomUUID } from 'node:crypto';
+import {
+  checkTextOriginalityAgainstStudies,
+  getStorytellingPatternsByIds,
+  type OriginalityCheckResult,
+} from './creatorIntelligence.js';
+import {
+  GEMINI_NATIVE_DEFAULT_MODEL,
+  GeminiClientError,
+  generateGeminiJson,
+  type GeminiJsonRequest,
+  type GeminiJsonResponse,
+} from './geminiClient.js';
+import { logEvent } from './logger.js';
+import {
+  buildContinuityReport,
+  evaluateStoryClaim,
+  getStoryProject,
+  recordContentRevisionAndInvalidateApproval,
+  refreshStoryDerivedFields,
+  type StoryActor,
+  type StoryClaimCategory,
+  type StoryProject,
+} from './stories.js';
+import { store } from './store.js';
+
+export type StoryDevSection = 'brief' | 'bible' | 'characters' | 'episodes' | 'scene_outline' | 'claims';
+export type AiDraftReviewStatus = 'draft' | 'reviewed';
+
+export interface DevelopedSceneBeat {
+  beat_number: number;
+  title: string;
+  duration_seconds: number;
+  location: string;
+  mood: string;
+  emotional_beat: string;
+  curiosity_loop: string;
+  visual_direction: string;
+  narration_direction: string;
+  summary: string;
+  claim_category: StoryClaimCategory;
+  source_reference_ids: string[];
+}
+
+export interface DevelopedCharacterDraft {
+  temp_key: string;
+  name: string;
+  description: string;
+  visual_appearance: string;
+  personality_traits: string[];
+  motivations: string[];
+  goals: string[];
+  history: string;
+  continuity_constraints: string[];
+  is_fictionalized: boolean;
+  relationship_notes: string[];
+}
+
+export interface DevelopedEpisodeDraft {
+  episode_number: number;
+  title: string;
+  summary: string;
+  unresolved_plot_points: string[];
+}
+
+export interface ProposedClaimDraft {
+  id: string;
+  claim_text: string;
+  claim_category: StoryClaimCategory;
+  reference_ids: string[];
+  rationale: string;
+}
+
+export interface AiStoryDevelopmentDraft {
+  id: string;
+  story_id: string;
+  review_status: AiDraftReviewStatus;
+  review_notes: string | null;
+  reviewed_by: StoryActor | null;
+  reviewed_at: string | null;
+  is_ai_generated: true;
+  provider: 'google-gemini-native-rest';
+  model: string;
+  evidence_scope: 'title_and_abstract_only' | 'general_creative';
+  tone: string;
+  pacing: 'slow-burn' | 'balanced' | 'fast-hook';
+  style: string;
+  creator_direction: string;
+  creator_pattern_ids_used: string[];
+  brief: {
+    premise: string;
+    audience_promise: string;
+    opening_hook: string;
+    central_conflict: string;
+    stakes: string;
+    escalation: string;
+    major_revelations_or_twists: string;
+    ending_and_payoff: string;
+    unresolved_questions_or_cliffhangers: string;
+  };
+  story_bible: {
+    world_description: string;
+    setting: string;
+    rules_and_constraints: string[];
+    themes: string[];
+    continuity_notes: string[];
+  };
+  characters: DevelopedCharacterDraft[];
+  episodes: DevelopedEpisodeDraft[];
+  scene_outline: DevelopedSceneBeat[];
+  proposed_claims: ProposedClaimDraft[];
+  flagged_items: Array<{ section: string; text: string; reason: string }>;
+  warnings: string[];
+  originality_check: OriginalityCheckResult;
+  applied_sections: StoryDevSection[];
+  refinement_history: Array<{
+    id: string;
+    section: StoryDevSection;
+    instructions: string;
+    timestamp: string;
+    actor: StoryActor | null;
+  }>;
+  usage: {
+    prompt_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    latency_ms: number;
+  };
+  generated_at: string;
+  updated_at: string;
+}
+
+export class StoryDevelopmentError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'StoryDevelopmentError';
+    this.statusCode = statusCode;
+  }
+}
+
+const VALID_CLAIM_CATS = new Set<StoryClaimCategory>([
+  'documented_fact',
+  'interpretation',
+  'hypothesis',
+  'creative_addition',
+]);
+
+const VALID_SECTIONS = new Set<StoryDevSection>([
+  'brief',
+  'bible',
+  'characters',
+  'episodes',
+  'scene_outline',
+  'claims',
+]);
+
+type GeminiCaller = <T = unknown>(request: GeminiJsonRequest<T>) => Promise<GeminiJsonResponse<T>>;
+let customStoryDevGeminiCallerForTests: GeminiCaller | null = null;
+
+export function setStoryDevGeminiCallerForTests(caller: GeminiCaller | null): void {
+  customStoryDevGeminiCallerForTests = caller;
+}
+
+function cleanStr(val: unknown, maxLen = 800): string {
+  return typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+}
+
+function cleanStrArr(val: unknown, maxItems = 12, maxLen = 240): string[] {
+  if (!Array.isArray(val)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim().slice(0, maxLen);
+    if (!cleaned || seen.has(cleaned.toLowerCase())) continue;
+    seen.add(cleaned.toLowerCase());
+    out.push(cleaned);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function getValidReferenceSet(story: StoryProject): Set<string> {
+  const set = new Set<string>();
+  for (const d of story.research_integration.linked_dossiers) {
+    for (const rid of d.available_reference_ids) {
+      if (rid) set.add(rid);
+    }
+  }
+  return set;
+}
+
+function filterValidRefs(rawRefs: unknown, validSet: Set<string>): {
+  valid: string[];
+  removed: string[];
+} {
+  const valid: string[] = [];
+  const removed: string[] = [];
+  const seen = new Set<string>();
+  if (!Array.isArray(rawRefs)) return { valid, removed };
+  for (const item of rawRefs) {
+    if (typeof item !== 'string') continue;
+    const rid = item.trim().slice(0, 40);
+    if (!rid || seen.has(rid)) continue;
+    seen.add(rid);
+    if (validSet.has(rid)) valid.push(rid);
+    else removed.push(rid);
+  }
+  return { valid, removed };
+}
+
+function buildStoryPromptPayload(
+  story: StoryProject,
+  options: {
+    tone: string;
+    pacing: 'slow-burn' | 'balanced' | 'fast-hook';
+    style: string;
+    creatorDirection: string;
+    patternIds: string[];
+  },
+) {
+  const patterns = getStorytellingPatternsByIds(options.patternIds);
+  const validRefs = Array.from(getValidReferenceSet(story));
+  const handoff = story.research_integration.source_research_handoff ?? null;
+
+  return {
+    story: {
+      id: story.id,
+      title: story.title,
+      genre: story.genre,
+      classification: story.classification,
+      structure_type: story.structure_type,
+      target_duration_seconds: story.target_duration_seconds,
+      intended_audience: story.intended_audience,
+      intended_platform: story.intended_platform,
+      existing_brief: story.brief,
+      existing_bible: story.story_bible,
+      existing_characters: story.characters.map((c) => ({
+        name: c.name,
+        description: c.description,
+        motivations: c.motivations,
+        visual_appearance: c.visual_appearance ?? '',
+        is_fictionalized: c.is_fictionalized,
+      })),
+    },
+    research_context: handoff
+      ? {
+          canonical_topic: handoff.canonical_topic,
+          evidence_scope: handoff.evidence_scope,
+          ai_brief_review_status: handoff.ai_brief_review_status,
+          psychological_mechanisms: handoff.psychological_mechanisms,
+          evidence_caveats: handoff.evidence_caveats,
+          valid_reference_ids: validRefs,
+          existing_claims: story.research_integration.factual_claims.map((c) => ({
+            claim_category: c.claim_category,
+            claim_text: c.claim_text,
+            reference_ids: c.reference_ids,
+          })),
+        }
+      : {
+          valid_reference_ids: validRefs,
+          documented_inspiration: story.research_integration.documented_inspiration,
+        },
+    creative_controls: {
+      tone: options.tone,
+      pacing: options.pacing,
+      style: options.style,
+      creator_direction: options.creatorDirection,
+    },
+    abstract_storytelling_patterns: patterns.map((p) => ({
+      name: p.name,
+      archetype: p.archetype,
+      abstract_principle: p.abstract_principle,
+      how_to_apply: p.how_to_apply,
+      do_not_copy_guidance: p.do_not_copy_guidance,
+    })),
+  };
+}
+
+function sanitizeDraftSections(
+  raw: Record<string, unknown>,
+  story: StoryProject,
+  meta: {
+    id: string;
+    tone: string;
+    pacing: 'slow-burn' | 'balanced' | 'fast-hook';
+    style: string;
+    creatorDirection: string;
+    patternIds: string[];
+    model: string;
+    usage: AiStoryDevelopmentDraft['usage'];
+    now: string;
+  },
+): AiStoryDevelopmentDraft {
+  const validRefSet = getValidReferenceSet(story);
+  const flaggedItems: AiStoryDevelopmentDraft['flagged_items'] = [];
+  const warnings: string[] = [];
+  const isDocumentedReal = story.classification === 'documented_real';
+  const hasResearch = story.research_integration.linked_dossiers.length > 0;
+  const handoff = story.research_integration.source_research_handoff;
+
+  if (hasResearch) {
+    warnings.push(
+      'Evidence scope is title_and_abstract_only. All research references link to abstracts, not full-text verification.',
+    );
+  }
+  if (handoff?.ai_brief_review_status === 'draft') {
+    warnings.push(
+      'Source AI Research Brief is still in DRAFT (unreviewed) status. Human review of every factual claim is mandatory.',
+    );
+  }
+
+  const rawBrief = (raw.brief && typeof raw.brief === 'object' ? raw.brief : {}) as Record<string, unknown>;
+  const brief = {
+    premise: cleanStr(rawBrief.premise, 1500) || story.brief.premise,
+    audience_promise: cleanStr(rawBrief.audience_promise, 800),
+    opening_hook: cleanStr(rawBrief.opening_hook, 600) || story.brief.opening_hook,
+    central_conflict: cleanStr(rawBrief.central_conflict, 1000) || story.brief.central_conflict,
+    stakes: cleanStr(rawBrief.stakes, 1000),
+    escalation: cleanStr(rawBrief.escalation, 1200),
+    major_revelations_or_twists: isDocumentedReal
+      ? ''
+      : cleanStr(rawBrief.major_revelations_or_twists, 1200),
+    ending_and_payoff: cleanStr(rawBrief.ending_and_payoff, 1000),
+    unresolved_questions_or_cliffhangers: cleanStr(rawBrief.unresolved_questions_or_cliffhangers, 1000),
+  };
+
+  if (isDocumentedReal && cleanStr(rawBrief.major_revelations_or_twists, 200)) {
+    flaggedItems.push({
+      section: 'brief',
+      text: cleanStr(rawBrief.major_revelations_or_twists, 240),
+      reason: 'Dramatized plot twists are blocked on documented_real stories.',
+    });
+  }
+
+  const rawBible = (raw.story_bible && typeof raw.story_bible === 'object'
+    ? raw.story_bible
+    : {}) as Record<string, unknown>;
+  const storyBible = {
+    world_description: cleanStr(rawBible.world_description, 1500),
+    setting: cleanStr(rawBible.setting, 400),
+    rules_and_constraints: cleanStrArr(rawBible.rules_and_constraints, 10, 220),
+    themes: cleanStrArr(rawBible.themes, 10, 80),
+    continuity_notes: cleanStrArr(rawBible.continuity_notes, 10, 240),
+  };
+
+  const characters: DevelopedCharacterDraft[] = [];
+  if (isDocumentedReal) {
+    if (Array.isArray(raw.characters) && raw.characters.length > 0) {
+      flaggedItems.push({
+        section: 'characters',
+        text: `${raw.characters.length} generated character(s)`,
+        reason: 'Invented fictional characters are disallowed for documented_real stories.',
+      });
+    }
+  } else if (Array.isArray(raw.characters)) {
+    for (const item of raw.characters.slice(0, 4)) {
+      if (!item || typeof item !== 'object') continue;
+      const c = item as Record<string, unknown>;
+      const name = cleanStr(c.name, 100);
+      if (!name) continue;
+      characters.push({
+        temp_key: cleanStr(c.temp_key, 40) || `char-${characters.length + 1}`,
+        name,
+        description: cleanStr(c.description, 500),
+        visual_appearance: cleanStr(c.visual_appearance, 400),
+        personality_traits: cleanStrArr(c.personality_traits, 8, 60),
+        motivations: cleanStrArr(c.motivations, 6, 160),
+        goals: cleanStrArr(c.goals, 6, 160),
+        history: cleanStr(c.history, 600),
+        continuity_constraints: cleanStrArr(c.continuity_constraints, 6, 180),
+        is_fictionalized: true,
+        relationship_notes: cleanStrArr(c.relationship_notes, 6, 200),
+      });
+    }
+  }
+
+  const episodes: DevelopedEpisodeDraft[] = [];
+  if (story.structure_type === 'series' && Array.isArray(raw.episodes)) {
+    raw.episodes.slice(0, 6).forEach((item, idx) => {
+      if (!item || typeof item !== 'object') return;
+      const e = item as Record<string, unknown>;
+      const title = cleanStr(e.title, 160);
+      if (!title) return;
+      episodes.push({
+        episode_number: Math.max(1, Math.round(Number(e.episode_number) || idx + 1)),
+        title,
+        summary: cleanStr(e.summary, 600),
+        unresolved_plot_points: cleanStrArr(e.unresolved_plot_points, 6, 180),
+      });
+    });
+  }
+
+  const sceneOutline: DevelopedSceneBeat[] = [];
+  if (Array.isArray(raw.scene_outline)) {
+    raw.scene_outline.slice(0, 8).forEach((item, idx) => {
+      if (!item || typeof item !== 'object') return;
+      const s = item as Record<string, unknown>;
+      const rawCat = typeof s.claim_category === 'string' ? s.claim_category.trim() : 'creative_addition';
+      let claimCategory: StoryClaimCategory = VALID_CLAIM_CATS.has(rawCat as StoryClaimCategory)
+        ? (rawCat as StoryClaimCategory)
+        : 'creative_addition';
+      const { valid, removed } = filterValidRefs(s.source_reference_ids, validRefSet);
+      if (removed.length > 0) {
+        flaggedItems.push({
+          section: 'scene_outline',
+          text: `Beat ${idx + 1}: removed invalid reference IDs (${removed.join(', ')})`,
+          reason: 'AI output cited reference ID(s) not present in linked research dossiers.',
+        });
+      }
+      if (claimCategory === 'documented_fact' && valid.length === 0) {
+        claimCategory = 'hypothesis';
+        flaggedItems.push({
+          section: 'scene_outline',
+          text: `Beat ${idx + 1}: "${cleanStr(s.title, 80)}"`,
+          reason: 'Downgraded from documented_fact to hypothesis because no valid dossier reference ID was cited.',
+        });
+      }
+      if (isDocumentedReal && claimCategory === 'creative_addition') {
+        flaggedItems.push({
+          section: 'scene_outline',
+          text: `Beat ${idx + 1}: "${cleanStr(s.title, 80)}"`,
+          reason: 'creative_addition beats require reclassification or removal on documented_real stories.',
+        });
+      }
+      sceneOutline.push({
+        beat_number: idx + 1,
+        title: cleanStr(s.title, 120) || `Beat ${idx + 1}`,
+        duration_seconds: Math.max(3, Math.min(60, Math.round(Number(s.duration_seconds) || 10))),
+        location: cleanStr(s.location, 140) || storyBible.setting || 'interior setting',
+        mood: cleanStr(s.mood, 60) || meta.tone,
+        emotional_beat: cleanStr(s.emotional_beat, 140) || 'Curiosity & tension',
+        curiosity_loop: cleanStr(s.curiosity_loop, 220),
+        visual_direction: cleanStr(s.visual_direction, 320),
+        narration_direction: cleanStr(s.narration_direction, 220),
+        summary: cleanStr(s.summary, 420),
+        claim_category: claimCategory,
+        source_reference_ids: valid,
+      });
+    });
+  }
+
+  const proposedClaims: ProposedClaimDraft[] = [];
+  if (Array.isArray(raw.proposed_claims)) {
+    for (const item of raw.proposed_claims.slice(0, 12)) {
+      if (!item || typeof item !== 'object') continue;
+      const cl = item as Record<string, unknown>;
+      const claimText = cleanStr(cl.claim_text, 600);
+      if (!claimText) continue;
+      const rawCat = typeof cl.claim_category === 'string' ? cl.claim_category.trim() : 'hypothesis';
+      const cat: StoryClaimCategory = VALID_CLAIM_CATS.has(rawCat as StoryClaimCategory)
+        ? (rawCat as StoryClaimCategory)
+        : 'hypothesis';
+      const { valid, removed } = filterValidRefs(cl.reference_ids, validRefSet);
+      if (removed.length > 0) {
+        flaggedItems.push({
+          section: 'claims',
+          text: claimText,
+          reason: `Stripped non-existent reference ID(s): ${removed.join(', ')}.`,
+        });
+      }
+      if (cat === 'documented_fact' && valid.length === 0) {
+        flaggedItems.push({
+          section: 'claims',
+          text: claimText,
+          reason: 'Rejected documented_fact proposal because it had no valid linked dossier reference ID.',
+        });
+        continue;
+      }
+      proposedClaims.push({
+        id: `pclaim-${randomUUID().slice(0, 8)}`,
+        claim_text: claimText,
+        claim_category: cat,
+        reference_ids: cat === 'creative_addition' ? [] : valid,
+        rationale: cleanStr(cl.rationale, 240),
+      });
+    }
+  }
+
+  const originalityText = [
+    brief.premise,
+    brief.opening_hook,
+    brief.central_conflict,
+    brief.major_revelations_or_twists,
+    brief.ending_and_payoff,
+    ...sceneOutline.map((s) => `${s.title} ${s.summary}`),
+  ].join(' ');
+  const originalityCheck = checkTextOriginalityAgainstStudies(originalityText);
+  if (!originalityCheck.is_original) {
+    warnings.push(originalityCheck.note);
+  }
+
+  return {
+    id: meta.id,
+    story_id: story.id,
+    review_status: 'draft',
+    review_notes: null,
+    reviewed_by: null,
+    reviewed_at: null,
+    is_ai_generated: true,
+    provider: 'google-gemini-native-rest',
+    model: meta.model,
+    evidence_scope: hasResearch ? 'title_and_abstract_only' : 'general_creative',
+    tone: meta.tone,
+    pacing: meta.pacing,
+    style: meta.style,
+    creator_direction: meta.creatorDirection,
+    creator_pattern_ids_used: meta.patternIds,
+    brief,
+    story_bible: storyBible,
+    characters,
+    episodes,
+    scene_outline: sceneOutline,
+    proposed_claims: proposedClaims,
+    flagged_items: flaggedItems,
+    warnings,
+    originality_check: originalityCheck,
+    applied_sections: [],
+    refinement_history: [],
+    usage: meta.usage,
+    generated_at: meta.now,
+    updated_at: meta.now,
+  };
+}
+
+export async function developStoryWithAi(
+  storyId: string,
+  options?: {
+    tone?: unknown;
+    pacing?: unknown;
+    style?: unknown;
+    creatorDirection?: unknown;
+    patternIds?: unknown;
+    actor?: StoryActor | null;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<{ story: StoryProject; draft: AiStoryDevelopmentDraft }> {
+  let story: StoryProject;
+  try {
+    story = await getStoryProject(storyId);
+  } catch {
+    throw new StoryDevelopmentError(`Story "${storyId}" not found.`, 404);
+  }
+
+  const tone = cleanStr(options?.tone, 40) || 'intimate-suspense';
+  const rawPacing = typeof options?.pacing === 'string' ? options.pacing.trim() : 'balanced';
+  const pacing: AiStoryDevelopmentDraft['pacing'] =
+    rawPacing === 'slow-burn' || rawPacing === 'fast-hook' ? rawPacing : 'balanced';
+  const style = cleanStr(options?.style, 60) || (story.classification === 'documented_real' ? 'investigative-doc' : 'faceless-thriller');
+  const creatorDirection = cleanStr(options?.creatorDirection, 800);
+  const patternIds = Array.isArray(options?.patternIds)
+    ? options.patternIds.filter((x): x is string => typeof x === 'string').slice(0, 5)
+    : [];
+
+  const caller = customStoryDevGeminiCallerForTests ?? generateGeminiJson;
+  const isDocReal = story.classification === 'documented_real';
+
+  const systemInstruction = [
+    'You are the Senior Story Development Agent for Behind Our Behaviour, a short-form faceless storytelling studio exploring human behaviour.',
+    'Develop a compelling, emotionally sharp narrative proposal from the provided story project and research context.',
+    'CRITICAL FACTUAL INTEGRITY RULES:',
+    '- NEVER invent scientific studies, statistics, DOIs, or reference IDs. Only use reference IDs listed in valid_reference_ids.',
+    '- Separate documented_fact (must cite valid_reference_ids), interpretation, hypothesis, and creative_addition clearly.',
+    '- Treat abstract-only research strictly as preliminary evidence; preserve caveats.',
+    isDocReal
+      ? '- This story is documented_real: return characters: [], no fictional twists, and no invented dialogue.'
+      : '- This story allows fictionalized framing: mark every invented character as is_fictionalized: true and tag dramatized beats/twists as creative_addition.',
+    '- If abstract_storytelling_patterns are supplied, learn their structural rhythm only — NEVER copy phrasing, titles, or plots.',
+    'Return strict JSON with keys: brief ({ premise, audience_promise, opening_hook, central_conflict, stakes, escalation, major_revelations_or_twists, ending_and_payoff, unresolved_questions_or_cliffhangers }), story_bible ({ world_description, setting, rules_and_constraints, themes, continuity_notes }), characters (array of { name, description, visual_appearance, personality_traits, motivations, goals, history, continuity_constraints, relationship_notes }), episodes (array for series stories only), scene_outline (4-6 beats with title, duration_seconds, location, mood, emotional_beat, curiosity_loop, visual_direction, narration_direction, summary, claim_category, source_reference_ids), proposed_claims (array of { claim_text, claim_category, reference_ids, rationale }).',
+  ].join(' ');
+
+  const prompt = JSON.stringify(
+    buildStoryPromptPayload(story, { tone, pacing, style, creatorDirection, patternIds }),
+  );
+
+  let response: GeminiJsonResponse<Record<string, unknown>>;
+  try {
+    response = await caller({
+      systemInstruction,
+      prompt,
+      temperature: 0.65,
+      timeoutMs: 60_000,
+      env: options?.env,
+      validate: (raw) => {
+        if (!raw || typeof raw !== 'object') {
+          throw new Error('Expected JSON object from Gemini story developer.');
+        }
+        const obj = raw as Record<string, unknown>;
+        if (!obj.brief || typeof obj.brief !== 'object') {
+          throw new Error('Response is missing required "brief" object.');
+        }
+        return obj;
+      },
+    });
+  } catch (err) {
+    // Never silently substitute generic thriller templates!
+    if (err instanceof GeminiClientError) {
+      throw new StoryDevelopmentError(err.message, err.statusCode);
+    }
+    throw new StoryDevelopmentError(
+      err instanceof Error ? err.message : 'AI story development failed.',
+      502,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const draft = sanitizeDraftSections(response.data, story, {
+    id: `sdev-${randomUUID().slice(0, 10)}`,
+    tone,
+    pacing,
+    style,
+    creatorDirection,
+    patternIds,
+    model: response.model || GEMINI_NATIVE_DEFAULT_MODEL,
+    usage: {
+      prompt_tokens: response.usageMetadata.promptTokenCount,
+      output_tokens: response.usageMetadata.candidatesTokenCount,
+      total_tokens: response.usageMetadata.totalTokenCount,
+      latency_ms: response.latencyMs,
+    },
+    now,
+  });
+
+  // Save as additive proposal ONLY — never overwrite manual brief/bible/characters or auto-approve!
+  story.ai_development_draft = draft;
+  story.updated_at = now;
+  const saved = await store.saveStory(story);
+
+  logEvent({
+    category: 'script',
+    message: `Generated AI story development proposal ${draft.id} for "${story.title}" via ${draft.model} (${draft.scene_outline.length} beats, ${draft.characters.length} character drafts, ${draft.flagged_items.length} integrity flags).`,
+    storyId: story.id,
+    actor: options?.actor ?? null,
+  });
+
+  return { story: saved, draft };
+}
+
+export async function refineStoryDevelopmentDraft(
+  storyId: string,
+  input: {
+    section: unknown;
+    instructions: unknown;
+    actor?: StoryActor | null;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<{ story: StoryProject; draft: AiStoryDevelopmentDraft }> {
+  let story: StoryProject;
+  try {
+    story = await getStoryProject(storyId);
+  } catch {
+    throw new StoryDevelopmentError(`Story "${storyId}" not found.`, 404);
+  }
+
+  const existing = story.ai_development_draft;
+  if (!existing) {
+    throw new StoryDevelopmentError(
+      'No AI story development draft exists yet. Generate one before refining.',
+      400,
+    );
+  }
+
+  const rawSection = typeof input.section === 'string' ? input.section.trim() : '';
+  if (!VALID_SECTIONS.has(rawSection as StoryDevSection)) {
+    throw new StoryDevelopmentError(
+      'Invalid section. Expected brief, bible, characters, episodes, scene_outline, or claims.',
+      400,
+    );
+  }
+  const section = rawSection as StoryDevSection;
+  const instructions = cleanStr(input.instructions, 800);
+  if (!instructions) {
+    throw new StoryDevelopmentError('Refinement instructions are required.', 400);
+  }
+
+  const caller = customStoryDevGeminiCallerForTests ?? generateGeminiJson;
+  const validRefs = Array.from(getValidReferenceSet(story));
+  const systemInstruction = [
+    `You are refining ONLY the "${section}" section of an AI story development proposal for Behind Our Behaviour.`,
+    'Preserve factual integrity, NEVER invent reference IDs, and keep documented facts separate from creative additions.',
+    'Return the FULL updated JSON object with the same top-level keys (brief, story_bible, characters, episodes, scene_outline, proposed_claims), changing only what the instructions request.',
+  ].join(' ');
+
+  const prompt = JSON.stringify({
+    story_classification: story.classification,
+    valid_reference_ids: validRefs,
+    section_to_refine: section,
+    refinement_instructions: instructions,
+    current_draft: {
+      brief: existing.brief,
+      story_bible: existing.story_bible,
+      characters: existing.characters,
+      episodes: existing.episodes,
+      scene_outline: existing.scene_outline,
+      proposed_claims: existing.proposed_claims,
+    },
+  });
+
+  let response: GeminiJsonResponse<Record<string, unknown>>;
+  try {
+    response = await caller({
+      systemInstruction,
+      prompt,
+      temperature: 0.55,
+      timeoutMs: 60_000,
+      env: input.env,
+      validate: (raw) => {
+        if (!raw || typeof raw !== 'object') {
+          throw new Error('Expected JSON object from Gemini refinement.');
+        }
+        return raw as Record<string, unknown>;
+      },
+    });
+  } catch (err) {
+    if (err instanceof GeminiClientError) {
+      throw new StoryDevelopmentError(err.message, err.statusCode);
+    }
+    throw new StoryDevelopmentError(
+      err instanceof Error ? err.message : 'Story draft refinement failed.',
+      502,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const rebuilt = sanitizeDraftSections(
+    {
+      brief: section === 'brief' ? response.data.brief ?? existing.brief : existing.brief,
+      story_bible:
+        section === 'bible'
+          ? response.data.story_bible ?? existing.story_bible
+          : existing.story_bible,
+      characters:
+        section === 'characters'
+          ? response.data.characters ?? existing.characters
+          : existing.characters,
+      episodes:
+        section === 'episodes' ? response.data.episodes ?? existing.episodes : existing.episodes,
+      scene_outline:
+        section === 'scene_outline'
+          ? response.data.scene_outline ?? existing.scene_outline
+          : existing.scene_outline,
+      proposed_claims:
+        section === 'claims'
+          ? response.data.proposed_claims ?? existing.proposed_claims
+          : existing.proposed_claims,
+    },
+    story,
+    {
+      id: existing.id,
+      tone: existing.tone,
+      pacing: existing.pacing,
+      style: existing.style,
+      creatorDirection: existing.creator_direction,
+      patternIds: existing.creator_pattern_ids_used,
+      model: response.model || existing.model,
+      usage: {
+        prompt_tokens: existing.usage.prompt_tokens + response.usageMetadata.promptTokenCount,
+        output_tokens: existing.usage.output_tokens + response.usageMetadata.candidatesTokenCount,
+        total_tokens: existing.usage.total_tokens + response.usageMetadata.totalTokenCount,
+        latency_ms: existing.usage.latency_ms + response.latencyMs,
+      },
+      now,
+    },
+  );
+
+  rebuilt.generated_at = existing.generated_at;
+  rebuilt.applied_sections = [...existing.applied_sections];
+  rebuilt.refinement_history = [
+    ...existing.refinement_history,
+    {
+      id: `ref-${randomUUID().slice(0, 8)}`,
+      section,
+      instructions,
+      timestamp: now,
+      actor: input.actor ? { userId: input.actor.userId, role: input.actor.role } : null,
+    },
+  ];
+  rebuilt.review_status = 'draft'; // Reset review on modification
+
+  story.ai_development_draft = rebuilt;
+  story.updated_at = now;
+  const saved = await store.saveStory(story);
+
+  return { story: saved, draft: rebuilt };
+}
+
+export async function reviewStoryDevelopmentDraft(
+  storyId: string,
+  input: {
+    status: unknown;
+    reviewNotes?: unknown;
+    actor: StoryActor;
+  },
+): Promise<{ story: StoryProject; draft: AiStoryDevelopmentDraft }> {
+  let story: StoryProject;
+  try {
+    story = await getStoryProject(storyId);
+  } catch {
+    throw new StoryDevelopmentError(`Story "${storyId}" not found.`, 404);
+  }
+  const draft = story.ai_development_draft;
+  if (!draft) {
+    throw new StoryDevelopmentError('No AI development draft found on this story.', 404);
+  }
+  const nextStatus = input.status === 'reviewed' ? 'reviewed' : input.status === 'draft' ? 'draft' : '';
+  if (!nextStatus) {
+    throw new StoryDevelopmentError('Invalid status. Expected "draft" or "reviewed".', 400);
+  }
+  const now = new Date().toISOString();
+  draft.review_status = nextStatus;
+  draft.review_notes = cleanStr(input.reviewNotes, 1000) || null;
+  draft.reviewed_by = nextStatus === 'reviewed' ? { userId: input.actor.userId, role: input.actor.role } : null;
+  draft.reviewed_at = nextStatus === 'reviewed' ? now : null;
+  draft.updated_at = now;
+  story.updated_at = now;
+  const saved = await store.saveStory(story);
+  return { story: saved, draft };
+}
+
+export async function applyStoryDevelopmentDraft(
+  storyId: string,
+  input: {
+    sections: unknown;
+    acknowledgeDraftAi?: unknown;
+    actor: StoryActor;
+  },
+): Promise<{
+  story: StoryProject;
+  applied_sections: StoryDevSection[];
+  continuity_report: ReturnType<typeof buildContinuityReport>;
+}> {
+  let story: StoryProject;
+  try {
+    story = await getStoryProject(storyId);
+  } catch {
+    throw new StoryDevelopmentError(`Story "${storyId}" not found.`, 404);
+  }
+  const draft = story.ai_development_draft;
+  if (!draft) {
+    throw new StoryDevelopmentError('No AI story development draft exists to apply.', 400);
+  }
+
+  const requestedSections = Array.isArray(input.sections)
+    ? Array.from(
+        new Set(
+          input.sections
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.trim())
+            .filter((s): s is StoryDevSection => VALID_SECTIONS.has(s as StoryDevSection)),
+        ),
+      )
+    : [];
+
+  if (requestedSections.length === 0) {
+    throw new StoryDevelopmentError(
+      'Select at least one section to apply (brief, bible, characters, episodes, claims).',
+      400,
+    );
+  }
+
+  if (draft.review_status === 'draft' && input.acknowledgeDraftAi !== true) {
+    throw new StoryDevelopmentError(
+      'AI development draft is unreviewed. Explicitly acknowledge (acknowledgeDraftAi: true) or mark the draft reviewed before applying.',
+      400,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const primaryDossierId = story.research_integration.linked_dossier_ids[0] ?? null;
+
+  for (const sec of requestedSections) {
+    if (sec === 'brief') {
+      story.brief = {
+        ...story.brief,
+        premise: draft.brief.premise || story.brief.premise,
+        audience_promise: draft.brief.audience_promise || story.brief.audience_promise,
+        opening_hook: draft.brief.opening_hook || story.brief.opening_hook,
+        central_conflict: draft.brief.central_conflict || story.brief.central_conflict,
+        stakes: draft.brief.stakes || story.brief.stakes,
+        escalation: draft.brief.escalation || story.brief.escalation,
+        major_revelations_or_twists:
+          story.classification === 'documented_real'
+            ? story.brief.major_revelations_or_twists
+            : draft.brief.major_revelations_or_twists || story.brief.major_revelations_or_twists,
+        ending_and_payoff: draft.brief.ending_and_payoff || story.brief.ending_and_payoff,
+        unresolved_questions_or_cliffhangers:
+          draft.brief.unresolved_questions_or_cliffhangers ||
+          story.brief.unresolved_questions_or_cliffhangers,
+      };
+    } else if (sec === 'bible') {
+      story.story_bible = {
+        ...story.story_bible,
+        world_description: draft.story_bible.world_description || story.story_bible.world_description,
+        setting: draft.story_bible.setting || story.story_bible.setting,
+        rules_and_constraints:
+          draft.story_bible.rules_and_constraints.length > 0
+            ? draft.story_bible.rules_and_constraints
+            : story.story_bible.rules_and_constraints,
+        themes:
+          draft.story_bible.themes.length > 0
+            ? draft.story_bible.themes
+            : story.story_bible.themes,
+        continuity_notes: Array.from(
+          new Set([...story.story_bible.continuity_notes, ...draft.story_bible.continuity_notes]),
+        ),
+      };
+    } else if (sec === 'characters' && story.classification !== 'documented_real') {
+      const existingNames = new Set(story.characters.map((c) => c.name.toLowerCase()));
+      for (const ch of draft.characters) {
+        if (existingNames.has(ch.name.toLowerCase())) continue;
+        story.characters.push({
+          id: `char-${randomUUID().slice(0, 10)}`,
+          name: ch.name,
+          description: ch.description,
+          visual_appearance: ch.visual_appearance,
+          personality_traits: ch.personality_traits,
+          motivations: ch.motivations,
+          goals: ch.goals,
+          relationships: [],
+          history: ch.history,
+          important_events: [],
+          development_over_time: [],
+          continuity_constraints: ch.continuity_constraints,
+          is_fictionalized: true,
+          created_at: now,
+          updated_at: now,
+        });
+        existingNames.add(ch.name.toLowerCase());
+        if (!story.research_integration.fictionalized_elements.includes(`Fictionalized character: ${ch.name}`)) {
+          story.research_integration.fictionalized_elements.push(
+            `Fictionalized character: ${ch.name}`,
+          );
+        }
+      }
+    } else if (sec === 'episodes' && story.structure_type === 'series') {
+      const existingNums = new Set(story.episodes.map((e) => e.episode_number));
+      for (const ep of draft.episodes) {
+        if (existingNums.has(ep.episode_number)) continue;
+        story.episodes.push({
+          id: `ep-${randomUUID().slice(0, 10)}`,
+          episode_number: ep.episode_number,
+          title: ep.title,
+          arc_id: null,
+          summary: ep.summary,
+          previous_episode_id: null,
+          next_episode_id: null,
+          unresolved_plot_points: ep.unresolved_plot_points,
+          character_ids: [],
+          continuity_references: [],
+          created_at: now,
+          updated_at: now,
+        });
+      }
+    } else if (sec === 'claims') {
+      const existingTexts = new Set(
+        story.research_integration.factual_claims.map((c) => c.claim_text.toLowerCase()),
+      );
+      for (const pc of draft.proposed_claims) {
+        if (existingTexts.has(pc.claim_text.toLowerCase())) continue;
+        const evaluated = evaluateStoryClaim(
+          story.classification,
+          story.research_integration.linked_dossiers,
+          {
+            claim_text: pc.claim_text,
+            claim_category: pc.claim_category,
+            dossier_id: pc.claim_category === 'creative_addition' ? null : primaryDossierId,
+            reference_ids: pc.reference_ids,
+          },
+        );
+        story.research_integration.factual_claims.push(evaluated);
+        existingTexts.add(pc.claim_text.toLowerCase());
+      }
+    }
+  }
+
+  draft.applied_sections = Array.from(new Set([...draft.applied_sections, ...requestedSections]));
+  draft.updated_at = now;
+
+  recordContentRevisionAndInvalidateApproval(
+    story,
+    `Applied AI story development draft sections: ${requestedSections.join(', ')}.`,
+    now,
+  );
+  story.updated_at = now;
+  refreshStoryDerivedFields(story);
+  const saved = await store.saveStory(story);
+  const continuity = buildContinuityReport(saved);
+
+  logEvent({
+    category: 'script',
+    message: `Applied AI development sections (${requestedSections.join(', ')}) to "${saved.title}" (rev v${saved.content_revision}; human approval remains required).`,
+    storyId: saved.id,
+    actor: input.actor,
+  });
+
+  return {
+    story: saved,
+    applied_sections: requestedSections,
+    continuity_report: continuity,
+  };
+}
+
+export async function discardStoryDevelopmentDraft(storyId: string): Promise<StoryProject> {
+  let story: StoryProject;
+  try {
+    story = await getStoryProject(storyId);
+  } catch {
+    throw new StoryDevelopmentError(`Story "${storyId}" not found.`, 404);
+  }
+  story.ai_development_draft = null;
+  story.updated_at = new Date().toISOString();
+  return store.saveStory(story);
+}
