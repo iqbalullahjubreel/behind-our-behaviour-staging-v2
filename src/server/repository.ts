@@ -359,9 +359,14 @@ export class InMemoryStorageRepository implements StorageRepository {
 
   async listDossierReviewHistory(dossierId: string): Promise<DossierReviewHistoryEntry[]> {
     const list = this.dossierReviews.get(dossierId) ?? [];
-    return [...list]
-      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-      .map((e) => structuredClone(e));
+    return list
+      .map((entry, index) => ({ entry, index }))
+      .sort(
+        (a, b) =>
+          Date.parse(b.entry.created_at) - Date.parse(a.entry.created_at) ||
+          b.index - a.index,
+      )
+      .map(({ entry }) => structuredClone(entry));
   }
 
   async listStories(): Promise<StoryProject[]> {

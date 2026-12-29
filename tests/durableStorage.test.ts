@@ -156,6 +156,36 @@ describe('Stage 2A — Durable Storage & Automation Recovery', () => {
     expect(history[0].to_status).toBe('reviewed');
   });
 
+  it('orders dossier review history newest-first even when draft and reviewed share the same millisecond', async () => {
+    const fixedTime = new Date('2026-12-29T12:00:00.000Z');
+    vi.useFakeTimers();
+    vi.setSystemTime(fixedTime);
+    try {
+      const dossier = await generateResearchDossier({
+        contentId: DEFAULT_CONTENT_ID,
+        actor: RESEARCHER_ACTOR,
+      });
+      await reviewResearchDossier(dossier.id, {
+        status: 'reviewed',
+        reviewNotes: 'Same-millisecond review transition.',
+        actor: ADMIN_ACTOR,
+      });
+
+      const savedSnapshot = persistentRepo.exportSnapshot();
+      const freshRepo = new InMemoryStorageRepository();
+      freshRepo.importSnapshot(savedSnapshot);
+      setStorageRepositoryForTests(freshRepo);
+
+      const history = await store.listDossierReviewHistory(dossier.id);
+      expect(history).toHaveLength(2);
+      expect(history[0].created_at).toBe(history[1].created_at);
+      expect(history[0].to_status).toBe('reviewed');
+      expect(history[1].to_status).toBe('draft');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('persists productions, visual assets, approvals, publishing records, and enforces approval gates across restart', async () => {
     const story = await createApprovedTestStory('Approval Gate Survivor');
     const prod = await createProductionFromStory(story.id, { actor: ADMIN_ACTOR });
