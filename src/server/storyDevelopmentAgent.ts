@@ -156,6 +156,264 @@ const VALID_SECTIONS = new Set<StoryDevSection>([
   'claims',
 ]);
 
+const CLAIM_CATEGORY_ENUM = ['documented_fact', 'interpretation', 'hypothesis', 'creative_addition'];
+
+const BRIEF_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: [
+    'premise',
+    'audience_promise',
+    'opening_hook',
+    'central_conflict',
+    'stakes',
+    'escalation',
+    'major_revelations_or_twists',
+    'ending_and_payoff',
+    'unresolved_questions_or_cliffhangers',
+  ],
+  properties: {
+    premise: { type: 'STRING' },
+    audience_promise: { type: 'STRING' },
+    opening_hook: { type: 'STRING' },
+    central_conflict: { type: 'STRING' },
+    stakes: { type: 'STRING' },
+    escalation: { type: 'STRING' },
+    major_revelations_or_twists: { type: 'STRING' },
+    ending_and_payoff: { type: 'STRING' },
+    unresolved_questions_or_cliffhangers: { type: 'STRING' },
+  },
+};
+
+const STORY_BIBLE_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: ['world_description', 'setting', 'rules_and_constraints', 'themes', 'continuity_notes'],
+  properties: {
+    world_description: { type: 'STRING' },
+    setting: { type: 'STRING' },
+    rules_and_constraints: { type: 'ARRAY', items: { type: 'STRING' } },
+    themes: { type: 'ARRAY', items: { type: 'STRING' } },
+    continuity_notes: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+};
+
+const CHARACTER_ITEM_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: [
+    'name',
+    'description',
+    'visual_appearance',
+    'personality_traits',
+    'motivations',
+    'goals',
+    'history',
+    'continuity_constraints',
+    'relationship_notes',
+  ],
+  properties: {
+    temp_key: { type: 'STRING' },
+    name: { type: 'STRING' },
+    description: { type: 'STRING' },
+    visual_appearance: { type: 'STRING' },
+    personality_traits: { type: 'ARRAY', items: { type: 'STRING' } },
+    motivations: { type: 'ARRAY', items: { type: 'STRING' } },
+    goals: { type: 'ARRAY', items: { type: 'STRING' } },
+    history: { type: 'STRING' },
+    continuity_constraints: { type: 'ARRAY', items: { type: 'STRING' } },
+    is_fictionalized: { type: 'BOOLEAN' },
+    relationship_notes: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+};
+
+const EPISODE_ITEM_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: ['episode_number', 'title', 'summary', 'unresolved_plot_points'],
+  properties: {
+    episode_number: { type: 'INTEGER' },
+    title: { type: 'STRING' },
+    summary: { type: 'STRING' },
+    unresolved_plot_points: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+};
+
+const SCENE_BEAT_ITEM_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: [
+    'title',
+    'duration_seconds',
+    'location',
+    'mood',
+    'emotional_beat',
+    'curiosity_loop',
+    'visual_direction',
+    'narration_direction',
+    'summary',
+    'claim_category',
+    'source_reference_ids',
+  ],
+  properties: {
+    title: { type: 'STRING' },
+    duration_seconds: { type: 'INTEGER' },
+    location: { type: 'STRING' },
+    mood: { type: 'STRING' },
+    emotional_beat: { type: 'STRING' },
+    curiosity_loop: { type: 'STRING' },
+    visual_direction: { type: 'STRING' },
+    narration_direction: { type: 'STRING' },
+    summary: { type: 'STRING' },
+    claim_category: { type: 'STRING', enum: CLAIM_CATEGORY_ENUM },
+    source_reference_ids: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+};
+
+const PROPOSED_CLAIM_ITEM_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: ['claim_text', 'claim_category', 'reference_ids', 'rationale'],
+  properties: {
+    id: { type: 'STRING' },
+    claim_text: { type: 'STRING' },
+    claim_category: { type: 'STRING', enum: CLAIM_CATEGORY_ENUM },
+    reference_ids: { type: 'ARRAY', items: { type: 'STRING' } },
+    rationale: { type: 'STRING' },
+  },
+};
+
+export const FULL_DEVELOPMENT_DRAFT_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: ['brief', 'story_bible', 'characters', 'episodes', 'scene_outline', 'proposed_claims'],
+  properties: {
+    brief: BRIEF_SCHEMA,
+    story_bible: STORY_BIBLE_SCHEMA,
+    characters: { type: 'ARRAY', items: CHARACTER_ITEM_SCHEMA },
+    episodes: { type: 'ARRAY', items: EPISODE_ITEM_SCHEMA },
+    scene_outline: { type: 'ARRAY', items: SCENE_BEAT_ITEM_SCHEMA },
+    proposed_claims: { type: 'ARRAY', items: PROPOSED_CLAIM_ITEM_SCHEMA },
+  },
+};
+
+export const SECTION_REFINEMENT_SCHEMAS: Record<StoryDevSection, Record<string, unknown>> = {
+  brief: {
+    type: 'OBJECT',
+    required: ['brief'],
+    properties: { brief: BRIEF_SCHEMA },
+  },
+  bible: {
+    type: 'OBJECT',
+    required: ['story_bible'],
+    properties: { story_bible: STORY_BIBLE_SCHEMA },
+  },
+  characters: {
+    type: 'OBJECT',
+    required: ['characters'],
+    properties: { characters: { type: 'ARRAY', items: CHARACTER_ITEM_SCHEMA } },
+  },
+  episodes: {
+    type: 'OBJECT',
+    required: ['episodes'],
+    properties: { episodes: { type: 'ARRAY', items: EPISODE_ITEM_SCHEMA } },
+  },
+  scene_outline: {
+    type: 'OBJECT',
+    required: ['scene_outline'],
+    properties: { scene_outline: { type: 'ARRAY', items: SCENE_BEAT_ITEM_SCHEMA } },
+  },
+  claims: {
+    type: 'OBJECT',
+    required: ['proposed_claims'],
+    properties: { proposed_claims: { type: 'ARRAY', items: PROPOSED_CLAIM_ITEM_SCHEMA } },
+  },
+};
+
+const SECTION_TOP_LEVEL_KEY: Record<StoryDevSection, string> = {
+  brief: 'brief',
+  bible: 'story_bible',
+  characters: 'characters',
+  episodes: 'episodes',
+  scene_outline: 'scene_outline',
+  claims: 'proposed_claims',
+};
+
+const SECTION_MAX_OUTPUT_TOKENS: Record<StoryDevSection, number> = {
+  brief: 2048,
+  bible: 2048,
+  episodes: 2048,
+  characters: 3072,
+  scene_outline: 4096,
+  claims: 4096,
+};
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isStringArray(val: unknown): boolean {
+  return Array.isArray(val) && val.every((item) => typeof item === 'string');
+}
+
+function validateRefinedSectionResponse(
+  section: StoryDevSection,
+  raw: unknown,
+): Record<string, unknown> {
+  if (!isPlainObject(raw)) {
+    throw new Error('Expected a JSON object from Gemini refinement.');
+  }
+  const key = SECTION_TOP_LEVEL_KEY[section];
+  const value = raw[key];
+
+  if (section === 'bible') {
+    if (!isPlainObject(value)) {
+      throw new Error('Refinement response is missing required "story_bible" object.');
+    }
+    if (typeof value.world_description !== 'string' || !value.world_description.trim()) {
+      throw new Error('Refined "story_bible.world_description" must be a non-empty string.');
+    }
+    if (value.setting !== undefined && typeof value.setting !== 'string') {
+      throw new Error('Refined "story_bible.setting" must be a string.');
+    }
+    for (const arrKey of ['rules_and_constraints', 'themes', 'continuity_notes'] as const) {
+      if (value[arrKey] !== undefined && !isStringArray(value[arrKey])) {
+        throw new Error(`Refined "story_bible.${arrKey}" must be an array of strings.`);
+      }
+    }
+    return raw;
+  }
+
+  if (section === 'brief') {
+    if (!isPlainObject(value)) {
+      throw new Error('Refinement response is missing required "brief" object.');
+    }
+    if (typeof value.premise !== 'string' || !value.premise.trim()) {
+      throw new Error('Refined "brief.premise" must be a non-empty string.');
+    }
+    if (typeof value.opening_hook !== 'string' || !value.opening_hook.trim()) {
+      throw new Error('Refined "brief.opening_hook" must be a non-empty string.');
+    }
+    return raw;
+  }
+
+  if (!Array.isArray(value)) {
+    throw new Error(`Refinement response is missing required "${key}" array.`);
+  }
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    if (!isPlainObject(item)) {
+      throw new Error(`Refined "${key}[${i}]" must be an object.`);
+    }
+    if (section === 'characters' && (typeof item.name !== 'string' || !item.name.trim())) {
+      throw new Error(`Refined "characters[${i}].name" must be a non-empty string.`);
+    }
+    if (section === 'episodes' && (typeof item.title !== 'string' || !item.title.trim())) {
+      throw new Error(`Refined "episodes[${i}].title" must be a non-empty string.`);
+    }
+    if (section === 'scene_outline' && (typeof item.title !== 'string' || !item.title.trim())) {
+      throw new Error(`Refined "scene_outline[${i}].title" must be a non-empty string.`);
+    }
+    if (section === 'claims' && (typeof item.claim_text !== 'string' || !item.claim_text.trim())) {
+      throw new Error(`Refined "proposed_claims[${i}].claim_text" must be a non-empty string.`);
+    }
+  }
+  return raw;
+}
+
 type GeminiCaller = <T = unknown>(request: GeminiJsonRequest<T>) => Promise<GeminiJsonResponse<T>>;
 let customStoryDevGeminiCallerForTests: GeminiCaller | null = null;
 
@@ -340,10 +598,10 @@ function sanitizeDraftSections(
     : {}) as Record<string, unknown>;
   const storyBible = {
     world_description: cleanStr(rawBible.world_description, 1500),
-    setting: cleanStr(rawBible.setting, 400),
-    rules_and_constraints: cleanStrArr(rawBible.rules_and_constraints, 10, 220),
-    themes: cleanStrArr(rawBible.themes, 10, 80),
-    continuity_notes: cleanStrArr(rawBible.continuity_notes, 10, 240),
+    setting: cleanStr(rawBible.setting, 600),
+    rules_and_constraints: cleanStrArr(rawBible.rules_and_constraints, 12, 300),
+    themes: cleanStrArr(rawBible.themes, 10, 120),
+    continuity_notes: cleanStrArr(rawBible.continuity_notes, 12, 350),
   };
 
   const characters: DevelopedCharacterDraft[] = [];
@@ -580,18 +838,20 @@ export async function developStoryWithAi(
     response = await caller({
       systemInstruction,
       prompt,
-      temperature: 0.65,
+      responseSchema: FULL_DEVELOPMENT_DRAFT_SCHEMA,
+      temperature: 0.55,
+      maxOutputTokens: 4096,
       timeoutMs: 60_000,
+      retryOnInvalidJson: true,
       env: options?.env,
       validate: (raw) => {
-        if (!raw || typeof raw !== 'object') {
+        if (!isPlainObject(raw)) {
           throw new Error('Expected JSON object from Gemini story developer.');
         }
-        const obj = raw as Record<string, unknown>;
-        if (!obj.brief || typeof obj.brief !== 'object') {
+        if (!isPlainObject(raw.brief)) {
           throw new Error('Response is missing required "brief" object.');
         }
-        return obj;
+        return raw;
       },
     });
   } catch (err) {
@@ -677,24 +937,43 @@ export async function refineStoryDevelopmentDraft(
 
   const caller = customStoryDevGeminiCallerForTests ?? generateGeminiJson;
   const validRefs = Array.from(getValidReferenceSet(story));
+  const targetKey = SECTION_TOP_LEVEL_KEY[section];
+  const isDocReal = story.classification === 'documented_real';
+  const currentSectionData: Record<StoryDevSection, unknown> = {
+    brief: existing.brief,
+    bible: existing.story_bible,
+    characters: existing.characters,
+    episodes: existing.episodes,
+    scene_outline: existing.scene_outline,
+    claims: existing.proposed_claims,
+  };
+
   const systemInstruction = [
-    `You are refining ONLY the "${section}" section of an AI story development proposal for Behind Our Behaviour.`,
-    'Preserve factual integrity, NEVER invent reference IDs, and keep documented facts separate from creative additions.',
-    'Return the FULL updated JSON object with the same top-level keys (brief, story_bible, characters, episodes, scene_outline, proposed_claims), changing only what the instructions request.',
+    `You are refining ONLY the "${section}" section ("${targetKey}") of an AI story development proposal for Behind Our Behaviour.`,
+    'Preserve factual integrity, NEVER invent reference IDs, and keep documented facts separate from interpretations, hypotheses, and creative additions.',
+    isDocReal
+      ? 'This story is documented_real: do not introduce fictional characters or dramatized plot twists.'
+      : 'Keep fictionalized framing clearly separated from documented facts.',
+    `Return strict JSON containing ONLY the single top-level key "${targetKey}" matching the response schema.`,
+    'Keep strings concise and properly JSON-escaped.',
   ].join(' ');
 
   const prompt = JSON.stringify({
+    story_title: story.title,
     story_classification: story.classification,
+    structure_type: story.structure_type,
     valid_reference_ids: validRefs,
     section_to_refine: section,
     refinement_instructions: instructions,
-    current_draft: {
-      brief: existing.brief,
-      story_bible: existing.story_bible,
-      characters: existing.characters,
-      episodes: existing.episodes,
-      scene_outline: existing.scene_outline,
-      proposed_claims: existing.proposed_claims,
+    current_section: { [targetKey]: currentSectionData[section] },
+    context_summary: {
+      premise: existing.brief.premise,
+      central_conflict: existing.brief.central_conflict,
+      themes: existing.story_bible.themes,
+      character_names: existing.characters.map((c) => c.name),
+      tone: existing.tone,
+      pacing: existing.pacing,
+      style: existing.style,
     },
   });
 
@@ -703,17 +982,16 @@ export async function refineStoryDevelopmentDraft(
     response = await caller({
       systemInstruction,
       prompt,
-      temperature: 0.55,
+      responseSchema: SECTION_REFINEMENT_SCHEMAS[section],
+      temperature: 0.35,
+      maxOutputTokens: SECTION_MAX_OUTPUT_TOKENS[section],
       timeoutMs: 60_000,
+      retryOnInvalidJson: true,
       env: input.env,
-      validate: (raw) => {
-        if (!raw || typeof raw !== 'object') {
-          throw new Error('Expected JSON object from Gemini refinement.');
-        }
-        return raw as Record<string, unknown>;
-      },
+      validate: (raw) => validateRefinedSectionResponse(section, raw),
     });
   } catch (err) {
+    // Existing proposal MUST remain untouched whenever refinement fails
     if (err instanceof GeminiClientError) {
       throw new StoryDevelopmentError(err.message, err.statusCode);
     }
@@ -724,27 +1002,17 @@ export async function refineStoryDevelopmentDraft(
   }
 
   const now = new Date().toISOString();
-  const rebuilt = sanitizeDraftSections(
+  // Sanitize only the refined section via sanitizeDraftSections, then surgically merge onto a clone
+  // so untouched sections, claim IDs, long audited claim text, and existing audit flags/warnings stay intact.
+  const sanitizedPatch = sanitizeDraftSections(
     {
-      brief: section === 'brief' ? response.data.brief ?? existing.brief : existing.brief,
-      story_bible:
-        section === 'bible'
-          ? response.data.story_bible ?? existing.story_bible
-          : existing.story_bible,
-      characters:
-        section === 'characters'
-          ? response.data.characters ?? existing.characters
-          : existing.characters,
-      episodes:
-        section === 'episodes' ? response.data.episodes ?? existing.episodes : existing.episodes,
+      brief: section === 'brief' ? response.data.brief : existing.brief,
+      story_bible: section === 'bible' ? response.data.story_bible : existing.story_bible,
+      characters: section === 'characters' ? response.data.characters : existing.characters,
+      episodes: section === 'episodes' ? response.data.episodes : existing.episodes,
       scene_outline:
-        section === 'scene_outline'
-          ? response.data.scene_outline ?? existing.scene_outline
-          : existing.scene_outline,
-      proposed_claims:
-        section === 'claims'
-          ? response.data.proposed_claims ?? existing.proposed_claims
-          : existing.proposed_claims,
+        section === 'scene_outline' ? response.data.scene_outline : existing.scene_outline,
+      proposed_claims: section === 'claims' ? response.data.proposed_claims : existing.proposed_claims,
     },
     story,
     {
@@ -755,19 +1023,67 @@ export async function refineStoryDevelopmentDraft(
       creatorDirection: existing.creator_direction,
       patternIds: existing.creator_pattern_ids_used,
       model: response.model || existing.model,
-      usage: {
-        prompt_tokens: existing.usage.prompt_tokens + response.usageMetadata.promptTokenCount,
-        output_tokens: existing.usage.output_tokens + response.usageMetadata.candidatesTokenCount,
-        total_tokens: existing.usage.total_tokens + response.usageMetadata.totalTokenCount,
-        latency_ms: existing.usage.latency_ms + response.latencyMs,
-      },
+      usage: existing.usage,
       now,
     },
   );
 
-  rebuilt.generated_at = existing.generated_at;
-  rebuilt.applied_sections = [...existing.applied_sections];
-  rebuilt.refinement_history = [
+  const nextDraft: AiStoryDevelopmentDraft = structuredClone(existing);
+  if (section === 'brief') {
+    nextDraft.brief = sanitizedPatch.brief;
+  } else if (section === 'bible') {
+    nextDraft.story_bible = sanitizedPatch.story_bible;
+  } else if (section === 'characters') {
+    nextDraft.characters = sanitizedPatch.characters;
+  } else if (section === 'episodes') {
+    nextDraft.episodes = sanitizedPatch.episodes;
+  } else if (section === 'scene_outline') {
+    nextDraft.scene_outline = sanitizedPatch.scene_outline;
+  } else if (section === 'claims') {
+    nextDraft.proposed_claims = sanitizedPatch.proposed_claims;
+  }
+
+  // Merge new flags emitted for the refined section without wiping existing audit flags on other sections
+  const newSectionFlags = sanitizedPatch.flagged_items.filter((f) => f.section === section);
+  const existingFlagKeys = new Set(
+    nextDraft.flagged_items.map((f) => `${f.section}::${f.text}::${f.reason}`),
+  );
+  for (const flag of newSectionFlags) {
+    const key = `${flag.section}::${flag.text}::${flag.reason}`;
+    if (!existingFlagKeys.has(key)) {
+      nextDraft.flagged_items.push(flag);
+      existingFlagKeys.add(key);
+    }
+  }
+
+  const originalityText = [
+    nextDraft.brief.premise,
+    nextDraft.brief.opening_hook,
+    nextDraft.brief.central_conflict,
+    nextDraft.brief.major_revelations_or_twists,
+    nextDraft.brief.ending_and_payoff,
+    ...nextDraft.scene_outline.map((s) => `${s.title} ${s.summary}`),
+  ].join(' ');
+  nextDraft.originality_check = checkTextOriginalityAgainstStudies(originalityText);
+  if (
+    !nextDraft.originality_check.is_original &&
+    !nextDraft.warnings.includes(nextDraft.originality_check.note)
+  ) {
+    nextDraft.warnings.push(nextDraft.originality_check.note);
+  }
+
+  nextDraft.model = response.model || existing.model;
+  nextDraft.usage = {
+    prompt_tokens: existing.usage.prompt_tokens + response.usageMetadata.promptTokenCount,
+    output_tokens: existing.usage.output_tokens + response.usageMetadata.candidatesTokenCount,
+    total_tokens: existing.usage.total_tokens + response.usageMetadata.totalTokenCount,
+    latency_ms: existing.usage.latency_ms + response.latencyMs,
+  };
+  nextDraft.updated_at = now;
+  nextDraft.review_status = 'draft'; // Reset review on modification
+  nextDraft.reviewed_by = null;
+  nextDraft.reviewed_at = null;
+  nextDraft.refinement_history = [
     ...existing.refinement_history,
     {
       id: `ref-${randomUUID().slice(0, 8)}`,
@@ -777,13 +1093,12 @@ export async function refineStoryDevelopmentDraft(
       actor: input.actor ? { userId: input.actor.userId, role: input.actor.role } : null,
     },
   ];
-  rebuilt.review_status = 'draft'; // Reset review on modification
 
-  story.ai_development_draft = rebuilt;
+  story.ai_development_draft = nextDraft;
   story.updated_at = now;
   const saved = await store.saveStory(story);
 
-  return { story: saved, draft: rebuilt };
+  return { story: saved, draft: nextDraft };
 }
 
 export async function reviewStoryDevelopmentDraft(

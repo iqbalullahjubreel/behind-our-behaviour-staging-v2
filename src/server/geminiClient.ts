@@ -28,6 +28,7 @@ export interface GeminiJsonRequest<T = unknown> {
   baseBackoffMs?: number;
   env?: NodeJS.ProcessEnv;
   validate?: (value: unknown) => T;
+  retryOnInvalidJson?: boolean;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
 }
@@ -49,6 +50,7 @@ export type GeminiClientErrorCode =
   | 'GEMINI_TIMEOUT'
   | 'GEMINI_NETWORK_ERROR'
   | 'GEMINI_EMPTY_RESPONSE'
+  | 'GEMINI_TRUNCATED'
   | 'GEMINI_INVALID_JSON'
   | 'GEMINI_SCHEMA_ERROR';
 
@@ -144,6 +146,46 @@ export function getNativeGeminiStatus(env: NodeJS.ProcessEnv = process.env): {
   return { configured, model, baseUrl };
 }
 
+function extractSingleJsonBlock(raw: string): string | null {
+  // Check for a fenced JSON block even if brief non-JSON text surrounds it
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(raw);
+  if (fenceMatch && fenceMatch[1]?.trim()) {
+    return fenceMatch[1].trim();
+  }
+  // If brief prose wraps a complete JSON object or array, locate the outermost balanced braces/brackets
+  const startIdx = raw.search(/[\[{]/);
+  if (startIdx === -1) return null;
+  const openChar = raw[startIdx];
+  const closeChar = openChar === '{' ? '}' : ']';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === openChar) {
+      depth++;
+    } else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) {
+        return raw.slice(startIdx, i + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
 export function parseGeminiJsonText(rawText: string): unknown {
   const trimmed = rawText.trim();
   if (!trimmed) {
@@ -158,6 +200,14 @@ export function parseGeminiJsonText(rawText: string): unknown {
   try {
     return JSON.parse(candidate);
   } catch {
+    const extracted = extractSingleJsonBlock(trimmed);
+    if (extracted && extracted !== candidate) {
+      try {
+        return JSON.parse(extracted);
+      } catch {
+        // Fall through to explicit invalid JSON error
+      }
+    }
     throw new GeminiClientError('Gemini returned invalid JSON content.', {
       code: 'GEMINI_INVALID_JSON',
       statusCode: 502,
@@ -284,6 +334,7 @@ export async function generateGeminiJson<T = unknown>(
 
   const startedAt = Date.now();
   let lastError: GeminiClientError | null = null;
+  let invalidJsonRetries = 0;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -323,21 +374,23 @@ export async function generateGeminiJson<T = unknown>(
         candidates?: Array<{
           finishReason?: string;
           content?: {
-            parts?: Array<{ text?: string }>;
+            parts?: Array<{ text?: string; thought?: boolean }>;
           };
         }>;
       };
 
       const candidate = envelope?.candidates?.[0];
+      const finishReason = typeof candidate?.finishReason === 'string' ? candidate.finishReason : null;
       const text =
         candidate?.content?.parts
-          ?.map((part) => (typeof part?.text === 'string' ? part.text : ''))
+          ?.filter((part) => part?.thought !== true)
+          .map((part) => (typeof part?.text === 'string' ? part.text : ''))
           .join('') ?? '';
 
       if (!text.trim()) {
-        const finishReason = candidate?.finishReason ? ` (finishReason: ${candidate.finishReason})` : '';
+        const reasonSuffix = finishReason ? ` (finishReason: ${finishReason})` : '';
         lastError = new GeminiClientError(
-          `Gemini returned an empty completion${finishReason}.`,
+          `Gemini returned an empty completion${reasonSuffix}.`,
           {
             code: 'GEMINI_EMPTY_RESPONSE',
             statusCode: 502,
@@ -351,7 +404,39 @@ export async function generateGeminiJson<T = unknown>(
         throw lastError;
       }
 
-      const parsed = parseGeminiJsonText(text);
+      let parsed: unknown;
+      try {
+        parsed = parseGeminiJsonText(text);
+      } catch (parseErr) {
+        if (finishReason === 'MAX_TOKENS') {
+          const limitNote =
+            typeof generationConfig.maxOutputTokens === 'number'
+              ? ` (${generationConfig.maxOutputTokens} tokens)`
+              : '';
+          throw new GeminiClientError(
+            `Gemini response was truncated at the output token limit${limitNote} (finishReason: MAX_TOKENS) before completing valid JSON.`,
+            {
+              code: 'GEMINI_TRUNCATED',
+              statusCode: 502,
+              retryable: false,
+            },
+          );
+        }
+        if (request.retryOnInvalidJson && invalidJsonRetries < 1 && attempt < maxRetries) {
+          invalidJsonRetries++;
+          lastError =
+            parseErr instanceof GeminiClientError
+              ? parseErr
+              : new GeminiClientError('Gemini returned invalid JSON content.', {
+                  code: 'GEMINI_INVALID_JSON',
+                  statusCode: 502,
+                  retryable: false,
+                });
+          await sleepFn(computeBackoffMs(attempt, baseBackoffMs));
+          continue;
+        }
+        throw parseErr;
+      }
       let validated: T;
       if (request.validate) {
         try {
