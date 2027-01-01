@@ -9,7 +9,7 @@ import {
 } from '../src/server/topicProfiles.js';
 
 describe('topicProfiles', () => {
-  it('registers all 5 validated psychology topic profiles', () => {
+  it('registers all 6 validated built-in topic profiles including historical-research', () => {
     const profiles = listTopicProfiles();
     const ids = profiles.map((p) => p.id);
     expect(ids).toEqual([
@@ -18,7 +18,9 @@ describe('topicProfiles', () => {
       'habit-formation',
       'self-sabotage',
       'decision-making',
+      'historical-research',
     ]);
+    expect(DEFAULT_TOPIC_PROFILE_ID).toBe('procrastination');
 
     for (const profile of profiles) {
       expect(profile.displayName.length).toBeGreaterThan(0);
@@ -35,6 +37,38 @@ describe('topicProfiles', () => {
     expect(resolveTopicProfile(null).id).toBe('procrastination');
     expect(resolveTopicProfile('  SOCIAL-ANXIETY ').id).toBe('social-anxiety');
     expect(TOPIC_PROFILES['decision-making'].displayName).toBe('Decision-Making');
+  });
+
+  it('defines historical-research for documented primary-source and archival research', () => {
+    const historical = resolveTopicProfile('  HISTORICAL-RESEARCH ');
+    expect(historical.id).toBe('historical-research');
+    expect(historical.displayName).toBe('Historical Research');
+    expect(historical.primarySearchTerms).toEqual(
+      expect.arrayContaining([
+        'historical event',
+        'primary source',
+        'archival record',
+        'official record',
+        'government document',
+        'institutional archive',
+        'mission history',
+        'historical investigation',
+      ]),
+    );
+    expect(Object.keys(historical.relatedPsychologicalConcepts)).toEqual(
+      expect.arrayContaining([
+        'primary_sources',
+        'official_records',
+        'institutional_archives',
+        'chronology_and_timeline',
+        'evidence_verification',
+        'academic_and_reporting',
+      ]),
+    );
+    expect(historical.excludedTerms).toEqual(
+      expect.arrayContaining(['historical fiction', 'alternate history', 'conspiracy theory']),
+    );
+    expect(historical.searchPhrases.length).toBeGreaterThanOrEqual(3);
   });
 
   it('rejects empty, non-string, and unknown profile identifiers', () => {

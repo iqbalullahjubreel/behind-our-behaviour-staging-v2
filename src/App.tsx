@@ -16,7 +16,6 @@ import {
   Lock,
   LogIn,
   LogOut,
-  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -30,6 +29,12 @@ import { StoryStudioPanel } from './components/StoryStudioPanel';
 import { ProductionStudioPanel } from './components/ProductionStudioPanel';
 import { OperationsAnalyticsPanel } from './components/OperationsAnalyticsPanel';
 import { StorageHealthPanel } from './components/StorageHealthPanel';
+import {
+  QueueTopicForm,
+  TopicProfileSelect,
+  getProfileDisplayLabel,
+  resolveQueueItemProfileSelection,
+} from './components/QueueProfileControls';
 
 type ScreeningStatus = 'pending' | 'relevant' | 'uncertain' | 'irrelevant';
 type UserRole = 'ADMIN' | 'RESEARCHER' | 'VIEWER';
@@ -210,6 +215,7 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [newTopic, setNewTopic] = useState('');
+  const [newTopicProfileId, setNewTopicProfileId] = useState<string>('procrastination');
   const [selectedProfileId, setSelectedProfileId] = useState<string>('procrastination');
   const [addingTopic, setAddingTopic] = useState(false);
 
@@ -332,15 +338,21 @@ export default function App() {
         setState(data);
         setSelectedContentId(data.activeContentId);
         const currentItem = data.queue.find((q) => q.id === data.activeContentId);
-        const itemProfileId =
-          currentItem?.topic_profile_id || data.defaultTopicProfileId || 'procrastination';
-        setSelectedProfileId(itemProfileId);
-        const matchingProfile = data.topicProfiles?.find((p) => p.id === itemProfileId);
-        setSearchPhrasesInput((prev) =>
-          prev
-            ? prev
-            : (matchingProfile?.searchPhrases ?? data.defaultSearchPhrases ?? []).join('\n'),
+        const resolvedProfile = resolveQueueItemProfileSelection(
+          currentItem?.topic_profile_id,
+          data.defaultTopicProfileId,
+          data.topicProfiles,
         );
+        setSelectedProfileId(resolvedProfile.profileId);
+        if (resolvedProfile.isUnknownProfile) {
+          setSearchPhrasesInput('');
+        } else {
+          setSearchPhrasesInput((prev) =>
+            prev
+              ? prev
+              : resolvedProfile.searchPhrasesText || (data.defaultSearchPhrases ?? []).join('\n'),
+          );
+        }
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'Unable to load research state.');
       } finally {
@@ -549,19 +561,27 @@ export default function App() {
   }, [state, filterStatus, searchQuery]);
 
   const activeProfile = useMemo(
-    () =>
-      state?.topicProfiles?.find((p) => p.id === selectedProfileId) ??
-      state?.topicProfiles?.[0] ??
-      null,
+    () => state?.topicProfiles?.find((p) => p.id === selectedProfileId) ?? null,
     [state, selectedProfileId],
+  );
+  const isUnknownActiveProfile =
+    Boolean(selectedProfileId) &&
+    (state?.topicProfiles?.length ?? 0) > 0 &&
+    !activeProfile;
+  const activeProfileDisplayLabel = getProfileDisplayLabel(
+    selectedProfileId,
+    activeProfile,
+    isUnknownActiveProfile,
   );
 
   function handleProfileChange(nextProfileId: string) {
-    setSelectedProfileId(nextProfileId);
-    const matched = state?.topicProfiles?.find((p) => p.id === nextProfileId);
-    if (matched) {
-      setSearchPhrasesInput(matched.searchPhrases.join('\n'));
-    }
+    const resolved = resolveQueueItemProfileSelection(
+      nextProfileId,
+      state?.defaultTopicProfileId,
+      state?.topicProfiles ?? [],
+    );
+    setSelectedProfileId(resolved.profileId);
+    setSearchPhrasesInput(resolved.searchPhrasesText);
   }
 
   async function handleAddTopic(e: FormEvent) {
@@ -578,7 +598,7 @@ export default function App() {
       const response = await apiFetch('/api/queue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topic: trimmed, profileId: selectedProfileId }),
+        body: JSON.stringify({ topic: trimmed, profileId: newTopicProfileId }),
       });
       const data = await response.json();
       if (!response.ok) {
@@ -586,6 +606,7 @@ export default function App() {
       }
       setNewTopic('');
       setSelectedContentId(data.id);
+      handleProfileChange(data.topic_profile_id || newTopicProfileId);
       await loadState(data.id);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to add topic.');
@@ -889,28 +910,16 @@ export default function App() {
                 </span>
               </div>
             ) : (
-              <form onSubmit={handleAddTopic} className="flex w-full max-w-md items-center gap-2">
-                <input
-                  type="text"
-                  value={newTopic}
-                  onChange={(e) => setNewTopic(e.target.value)}
-                  placeholder="Queue new research topic..."
-                  disabled={!canWriteResearch}
-                  className="w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 placeholder:text-stone-400 focus:border-stone-700 focus:outline-none disabled:bg-stone-100"
-                />
-                <button
-                  type="submit"
-                  disabled={!canWriteResearch || addingTopic || !newTopic.trim()}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-stone-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {addingTopic ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Plus className="h-4 w-4" />
-                  )}
-                  Queue Topic
-                </button>
-              </form>
+              <QueueTopicForm
+                newTopic={newTopic}
+                onNewTopicChange={setNewTopic}
+                newTopicProfileId={newTopicProfileId}
+                onNewTopicProfileIdChange={setNewTopicProfileId}
+                topicProfiles={state?.topicProfiles ?? []}
+                canWriteResearch={canWriteResearch}
+                addingTopic={addingTopic}
+                onSubmit={handleAddTopic}
+              />
             )}
           </div>
 
@@ -1017,27 +1026,13 @@ export default function App() {
               </div>
 
               {(state?.topicProfiles?.length ?? 0) > 0 && (
-                <div className="w-full sm:w-56">
-                  <label
-                    htmlFor="profile-select"
-                    className="block text-xs font-semibold tracking-wide text-stone-500 uppercase"
-                  >
-                    Topic Evaluation Profile
-                  </label>
-                  <select
-                    id="profile-select"
-                    value={selectedProfileId}
-                    onChange={(e) => handleProfileChange(e.target.value)}
-                    disabled={isViewerOnly}
-                    className="mt-1.5 w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-900 focus:border-stone-700 focus:outline-none disabled:bg-stone-100"
-                  >
-                    {(state?.topicProfiles ?? []).map((profile) => (
-                      <option key={profile.id} value={profile.id}>
-                        {profile.displayName}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <TopicProfileSelect
+                  selectedProfileId={selectedProfileId}
+                  topicProfiles={state?.topicProfiles ?? []}
+                  isUnknownProfile={isUnknownActiveProfile}
+                  disabled={isViewerOnly}
+                  onChange={handleProfileChange}
+                />
               )}
             </div>
 
@@ -1071,7 +1066,7 @@ export default function App() {
           <PipelineCard
             step="1"
             title="Collect Research"
-            description={`Queries OpenAlex & Crossref for ${activeProfile?.displayName ?? 'Procrastination'} literature and screens titles/abstracts.`}
+            description={`Queries OpenAlex & Crossref for ${activeProfileDisplayLabel} literature and screens titles/abstracts.`}
             icon={<BookOpen className="h-4 w-4" />}
             running={runningStage === 'collect'}
             queuing={queuingStage === 'collect'}
@@ -1138,7 +1133,7 @@ export default function App() {
           <PipelineCard
             step="4"
             title="Evaluate Papers"
-            description={`Rule-based scoring (0–100) for ${activeProfile?.displayName ?? 'Procrastination'} signals and related concepts.`}
+            description={`Rule-based scoring (0–100) for ${activeProfileDisplayLabel} signals and related concepts.`}
             icon={<ClipboardCheck className="h-4 w-4" />}
             running={runningStage === 'evaluate'}
             queuing={queuingStage === 'evaluate'}

@@ -179,6 +179,7 @@ describe('Express API integration tests', () => {
       'habit-formation',
       'self-sabotage',
       'decision-making',
+      'historical-research',
     ]);
 
     const invalidQueue = await request(app)
@@ -208,6 +209,22 @@ describe('Express API integration tests', () => {
       .send({ topic: 'Social Anxiety Mechanisms', profileId: 'social-anxiety' });
     expect(queueRes.status).toBe(201);
     expect(queueRes.body.topic_profile_id).toBe('social-anxiety');
+
+    const historicalQueueRes = await request(app)
+      .post('/api/queue')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ topic: 'Apollo 13 Mission Records', profileId: 'historical-research' });
+    expect(historicalQueueRes.status).toBe(201);
+    expect(historicalQueueRes.body.topic_profile_id).toBe('historical-research');
+
+    const refreshedStateRes = await request(app)
+      .get(`/api/state?contentId=${encodeURIComponent(historicalQueueRes.body.id)}`)
+      .set('Authorization', `Bearer ${authToken}`);
+    expect(refreshedStateRes.status).toBe(200);
+    const createdHistorical = refreshedStateRes.body.queue.find(
+      (q: { id: string }) => q.id === historicalQueueRes.body.id,
+    );
+    expect(createdHistorical?.topic_profile_id).toBe('historical-research');
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

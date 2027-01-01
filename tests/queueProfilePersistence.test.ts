@@ -207,4 +207,58 @@ describe('content_queue topic_profile_id persistence (Supabase & in-memory)', ()
     expect((await store.getNextTopic(explicit.id))?.topic_profile_id).toBe('habit-formation');
     expect((await store.getNextTopic(defaulted.id))?.topic_profile_id).toBe('procrastination');
   });
+
+  it('persists and retrieves historical-research in Supabase queue operations', async () => {
+    enableFakeStagingSupabase();
+
+    const rows: ContentQueueItem[] = [];
+    const postPayloads: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method || 'GET').toUpperCase();
+      expect(url.pathname).toBe('/rest/v1/content_queue');
+
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        postPayloads.push(body);
+        const created: ContentQueueItem = {
+          id: 'queue-historical-1',
+          topic: String(body.topic),
+          topic_profile_id: String(body.topic_profile_id),
+          status: 'queued',
+          research_notes: null,
+          error_message: null,
+          created_at: new Date().toISOString(),
+        };
+        rows.push(created);
+        return jsonResponse([created], 201);
+      }
+
+      if (method === 'GET') {
+        const select = url.searchParams.get('select') ?? '';
+        expect(select.split(',').map((c) => c.trim())).toContain('topic_profile_id');
+        return jsonResponse(rows);
+      }
+
+      throw new Error(`Unexpected HTTP method: ${method}`);
+    });
+
+    const created = await store.createQueueTopic(
+      'Institutional Archive Investigation',
+      'historical-research',
+    );
+    expect(postPayloads[0]).toEqual({
+      topic: 'Institutional Archive Investigation',
+      topic_profile_id: 'historical-research',
+      status: 'queued',
+    });
+    expect(created.topic_profile_id).toBe('historical-research');
+
+    const listed = await store.listQueue();
+    expect(listed[0].topic_profile_id).toBe('historical-research');
+
+    const fetched = await store.getNextTopic(created.id);
+    expect(fetched?.topic_profile_id).toBe('historical-research');
+  });
 });
