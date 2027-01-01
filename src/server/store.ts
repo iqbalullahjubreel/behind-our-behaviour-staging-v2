@@ -455,31 +455,39 @@ export function resetMockStoreForTests(): void {
 export const store = {
   async listQueue(): Promise<ContentQueueItem[]> {
     if (isSupabaseConfigured()) {
-      return supabaseRequest<ContentQueueItem[]>('GET', 'content_queue', {
-        select: 'id,topic,status,research_notes,error_message,created_at',
+      const rows = await supabaseRequest<ContentQueueItem[]>('GET', 'content_queue', {
+        select: 'id,topic,topic_profile_id,status,research_notes,error_message,created_at',
         order: 'created_at.asc',
         limit: '50',
       });
+      return rows.map((row) => ({
+        ...row,
+        topic_profile_id: row.topic_profile_id || 'procrastination',
+      }));
     }
     return [...mockQueue];
   },
 
   async createQueueTopic(topic: string, topicProfileId?: string): Promise<ContentQueueItem> {
     const clean = topic.trim();
+    const resolvedProfileId = topicProfileId?.trim() || 'procrastination';
     if (isSupabaseConfigured()) {
       const created = await supabaseRequest<ContentQueueItem[]>(
         'POST',
         'content_queue',
         undefined,
-        { topic: clean, status: 'queued' },
+        { topic: clean, topic_profile_id: resolvedProfileId, status: 'queued' },
         { Prefer: 'return=representation' },
       );
-      return created[0];
+      return {
+        ...created[0],
+        topic_profile_id: created[0].topic_profile_id || resolvedProfileId,
+      };
     }
     const item: ContentQueueItem = {
       id: randomUUID(),
       topic: clean,
-      topic_profile_id: topicProfileId || 'procrastination',
+      topic_profile_id: resolvedProfileId,
       status: 'queued',
       research_notes: null,
       error_message: null,
@@ -492,7 +500,7 @@ export const store = {
   async getNextTopic(contentId?: string): Promise<ContentQueueItem | null> {
     if (isSupabaseConfigured()) {
       const params: Record<string, string> = {
-        select: 'id,topic,status,research_notes,error_message,created_at',
+        select: 'id,topic,topic_profile_id,status,research_notes,error_message,created_at',
         limit: '1',
       };
       if (contentId) {
@@ -503,7 +511,10 @@ export const store = {
         params.order = 'created_at.asc';
       }
       const rows = await supabaseRequest<ContentQueueItem[]>('GET', 'content_queue', params);
-      return rows[0] ?? null;
+      const row = rows[0];
+      return row
+        ? { ...row, topic_profile_id: row.topic_profile_id || 'procrastination' }
+        : null;
     }
 
     if (contentId) {
