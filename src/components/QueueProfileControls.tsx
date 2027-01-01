@@ -14,6 +14,26 @@ export interface ResolvedQueueProfileSelection<T extends TopicProfileOption = To
   searchPhrasesText: string;
 }
 
+export interface RequestSequenceGuard {
+  next: () => number;
+  isLatest: (requestId: number) => boolean;
+  invalidate: () => void;
+}
+
+export function createRequestSequenceGuard(): RequestSequenceGuard {
+  let latestId = 0;
+  return {
+    next: () => {
+      latestId += 1;
+      return latestId;
+    },
+    isLatest: (requestId: number) => requestId === latestId,
+    invalidate: () => {
+      latestId += 1;
+    },
+  };
+}
+
 export function resolveQueueItemProfileSelection<T extends TopicProfileOption>(
   itemProfileId: string | undefined | null,
   defaultTopicProfileId: string | undefined | null,

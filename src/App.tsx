@@ -32,6 +32,7 @@ import { StorageHealthPanel } from './components/StorageHealthPanel';
 import {
   QueueTopicForm,
   TopicProfileSelect,
+  createRequestSequenceGuard,
   getProfileDisplayLabel,
   resolveQueueItemProfileSelection,
 } from './components/QueueProfileControls';
@@ -231,9 +232,15 @@ export default function App() {
   const [loadingJobs, setLoadingJobs] = useState<boolean>(false);
   const [queuingStage, setQueuingStage] = useState<PipelineStage | null>(null);
   const activeJobIdsRef = useRef<Set<string>>(new Set());
+  const selectedContentIdRef = useRef<string>('');
+  const stateRequestGuardRef = useRef(createRequestSequenceGuard());
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('research');
   const [pendingStoryId, setPendingStoryId] = useState<string | null>(null);
   const [opsRefreshSignal, setOpsRefreshSignal] = useState<number>(0);
+
+  useEffect(() => {
+    selectedContentIdRef.current = selectedContentId;
+  }, [selectedContentId]);
 
   const clearAuthenticatedSession = useCallback((notice?: string) => {
     authTokenRef.current = null;
@@ -249,6 +256,9 @@ export default function App() {
           }
         : null,
     );
+    stateRequestGuardRef.current.invalidate();
+    selectedContentIdRef.current = '';
+    setSelectedContentId('');
     setState(null);
     setJobs([]);
     setAdminUsers([]);
@@ -326,16 +336,21 @@ export default function App() {
   const loadState = useCallback(
     async (contentId?: string) => {
       if (!authTokenRef.current) return;
+      const requestId = stateRequestGuardRef.current.next();
       setLoadingState(true);
       setErrorMessage(null);
       try {
         const qs = contentId ? `?contentId=${encodeURIComponent(contentId)}` : '';
         const response = await apiFetch(`/api/state${qs}`);
         const data: AppState & { error?: string } = await response.json();
+        if (!stateRequestGuardRef.current.isLatest(requestId)) {
+          return;
+        }
         if (!response.ok) {
           throw new Error(data.error || 'Unable to load research state.');
         }
         setState(data);
+        selectedContentIdRef.current = data.activeContentId;
         setSelectedContentId(data.activeContentId);
         const currentItem = data.queue.find((q) => q.id === data.activeContentId);
         const resolvedProfile = resolveQueueItemProfileSelection(
@@ -354,9 +369,14 @@ export default function App() {
           );
         }
       } catch (err) {
+        if (!stateRequestGuardRef.current.isLatest(requestId)) {
+          return;
+        }
         setErrorMessage(err instanceof Error ? err.message : 'Unable to load research state.');
       } finally {
-        setLoadingState(false);
+        if (stateRequestGuardRef.current.isLatest(requestId)) {
+          setLoadingState(false);
+        }
       }
     },
     [apiFetch],
@@ -384,8 +404,9 @@ export default function App() {
         const finishedIds = Array.from(prevActive).filter((id) => !nextActive.has(id));
         activeJobIdsRef.current = nextActive;
 
-        if (finishedIds.length > 0 && selectedContentId) {
-          void loadState(selectedContentId);
+        const activeContentId = selectedContentIdRef.current;
+        if (finishedIds.length > 0 && activeContentId) {
+          void loadState(activeContentId);
         }
       } catch (err) {
         if (!silent) {
@@ -395,7 +416,7 @@ export default function App() {
         if (!silent) setLoadingJobs(false);
       }
     },
-    [apiFetch, loadState, selectedContentId],
+    [apiFetch, loadState],
   );
 
   const loadAdminUsers = useCallback(async () => {
@@ -605,6 +626,7 @@ export default function App() {
         throw new Error(data.error || 'Failed to add topic.');
       }
       setNewTopic('');
+      selectedContentIdRef.current = data.id;
       setSelectedContentId(data.id);
       handleProfileChange(data.topic_profile_id || newTopicProfileId);
       await loadState(data.id);
@@ -1006,6 +1028,7 @@ export default function App() {
                   value={selectedContentId}
                   onChange={(e) => {
                     const id = e.target.value;
+                    selectedContentIdRef.current = id;
                     setSelectedContentId(id);
                     const nextItem = state?.queue.find((q) => q.id === id);
                     const nextProfileId =
