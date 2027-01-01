@@ -15,6 +15,7 @@ import {
 import { resetMockStoreForTests, store } from '../src/server/store.js';
 import { createStoryProject } from '../src/server/stories.js';
 import {
+  MAX_REFINEMENT_INSTRUCTION_LENGTH,
   refineStoryDevelopmentDraft,
   setStoryDevGeminiCallerForTests,
   type AiStoryDevelopmentDraft,
@@ -409,5 +410,243 @@ describe('Story Development Agent — section refinement JSON robustness', () =>
       const after = await store.getStory(story.id);
       expect(after?.ai_development_draft).toEqual(seeded);
     }
+  });
+
+  it('forwards instructions longer than 800 chars (up to 6,000) to Gemini unchanged and saves them verbatim in history', async () => {
+    const story = await createStoryProject({
+      title: 'Long Instruction Integrity Story',
+      genre: 'thriller',
+      classification: 'fictional',
+    });
+    const seeded = makeSeededDraft(story.id);
+    story.ai_development_draft = structuredClone(seeded);
+    await store.saveStory(story);
+
+    const longDetail =
+      'Include Apex Analytics corporate roles, exact embezzlement audit trail, how Julian discovered the fraud and was framed, three-year disappearance survival details, and delayed voice note delivery mechanics. ';
+    const longInstructions = `${longDetail.repeat(9)}END_MARKER_UNTRUNCATED`;
+    expect(longInstructions.length).toBeGreaterThan(1500);
+    expect(longInstructions.length).toBeLessThanOrEqual(MAX_REFINEMENT_INSTRUCTION_LENGTH);
+
+    const makeMockResp = <T,>(data: unknown) => ({
+      data: data as T,
+      model: 'gemini-3.5-flash-lite',
+      modelVersion: 'gemini-3.5-flash-lite',
+      finishReason: 'STOP',
+      attempts: 1,
+      usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 90, totalTokenCount: 210 },
+      latencyMs: 120,
+    });
+
+    let capturedPrompt: Record<string, unknown> = {};
+    setStoryDevGeminiCallerForTests(async (req) => {
+      capturedPrompt = JSON.parse(req.prompt) as Record<string, unknown>;
+      return makeMockResp({
+        story_bible: {
+          world_description: 'Updated with full concrete corporate timeline.',
+          setting: 'Apex Analytics offices and safe house',
+          rules_and_constraints: ['Preserve exact 3-year chronology.'],
+          themes: ['betrayal', 'accountability'],
+          continuity_notes: ['Voice note delayed via scheduled relay.'],
+        },
+      });
+    });
+
+    const { draft } = await refineStoryDevelopmentDraft(story.id, {
+      section: 'bible',
+      instructions: longInstructions,
+      actor: { userId: 'test-admin', role: 'ADMIN' },
+    });
+
+    expect(capturedPrompt.refinement_instructions).toBe(longInstructions);
+    expect(String(capturedPrompt.refinement_instructions)).toContain('END_MARKER_UNTRUNCATED');
+    expect(draft.refinement_history).toHaveLength(1);
+    expect(draft.refinement_history[0].instructions).toBe(longInstructions);
+  });
+
+  it('rejects empty and oversized (>6,000 char) instructions with HTTP 400 without calling Gemini or mutating the draft', async () => {
+    const story = await createStoryProject({
+      title: 'Instruction Validation Story',
+      genre: 'psychology',
+      classification: 'fictional',
+    });
+    const seeded = makeSeededDraft(story.id);
+    story.ai_development_draft = structuredClone(seeded);
+    await store.saveStory(story);
+
+    const callerSpy = vi.fn();
+    setStoryDevGeminiCallerForTests(callerSpy);
+
+    const emptyRes = await request(app)
+      .post(`/api/stories/${story.id}/develop/refine`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ section: 'bible', instructions: '    ' });
+    expect(emptyRes.status).toBe(400);
+    expect(emptyRes.body.error).toMatch(/required/i);
+    expect(callerSpy).not.toHaveBeenCalled();
+
+    const oversized = 'A'.repeat(MAX_REFINEMENT_INSTRUCTION_LENGTH + 1);
+    const overRes = await request(app)
+      .post(`/api/stories/${story.id}/develop/refine`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ section: 'bible', instructions: oversized });
+    expect(overRes.status).toBe(400);
+    expect(overRes.body.error).toContain('6,000');
+    expect(overRes.body.error).toContain('6,001');
+    expect(callerSpy).not.toHaveBeenCalled();
+
+    const after = await store.getStory(story.id);
+    expect(after?.ai_development_draft).toEqual(seeded);
+  });
+
+  it('sends expanded context_summary (brief, characters, bible, scene_outline, metadata) without duplicating current_section', async () => {
+    const story = await createStoryProject({
+      title: 'Rich Context Story',
+      genre: 'mystery',
+      classification: 'inspired_by_real_events',
+    });
+    const seeded = makeSeededDraft(story.id);
+    seeded.characters[0].relationship_notes = ['Distrusts Marcus after the audit.'];
+    story.ai_development_draft = structuredClone(seeded);
+    await store.saveStory(story);
+
+    const capturedBySection: Record<string, Record<string, unknown>> = {};
+    setStoryDevGeminiCallerForTests(async <T,>(req: { prompt: string }) => {
+      const parsed = JSON.parse(req.prompt) as Record<string, unknown>;
+      const sec = String(parsed.section_to_refine);
+      capturedBySection[sec] = parsed;
+      const data =
+        sec === 'bible' ? { story_bible: seeded.story_bible } : { characters: seeded.characters };
+      return {
+        data: data as T,
+        model: 'gemini-3.5-flash-lite',
+        modelVersion: 'gemini-3.5-flash-lite',
+        finishReason: 'STOP',
+        attempts: 1,
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 },
+        latencyMs: 50,
+      };
+    });
+
+    await refineStoryDevelopmentDraft(story.id, {
+      section: 'bible',
+      instructions: 'Ground the world in character motivations.',
+      actor: { userId: 'test-admin', role: 'ADMIN' },
+    });
+
+    const biblePrompt = capturedBySection.bible;
+    expect(biblePrompt.story_genre).toBe('mystery');
+    const bibleCtx = biblePrompt.context_summary as Record<string, unknown>;
+    expect(bibleCtx.genre).toBe('mystery');
+    expect(bibleCtx.tone).toBe('grounded');
+    expect(bibleCtx.pacing).toBe('balanced');
+    expect(bibleCtx.style).toBe('faceless-explainer');
+    expect(bibleCtx.structure_type).toBe(story.structure_type);
+    expect(bibleCtx.story_classification).toBe('inspired_by_real_events');
+    expect(bibleCtx.story_bible).toBeUndefined();
+    expect(bibleCtx.brief).toMatchObject({
+      escalation: seeded.brief.escalation,
+      major_revelations_or_twists: seeded.brief.major_revelations_or_twists,
+      ending_and_payoff: seeded.brief.ending_and_payoff,
+    });
+    expect(bibleCtx.characters).toEqual([
+      expect.objectContaining({
+        name: 'Maya',
+        description: 'Fictionalized student narrator.',
+        history: 'Repeats late-night avoidance cycles.',
+        motivations: ['clarity'],
+        relationship_notes: ['Distrusts Marcus after the audit.'],
+      }),
+    ]);
+    expect(bibleCtx.scene_outline).toEqual([
+      expect.objectContaining({
+        beat_number: 1,
+        title: 'Beyond Time Management',
+        summary: 'Frames the core hypothesis cautiously.',
+      }),
+    ]);
+
+    await refineStoryDevelopmentDraft(story.id, {
+      section: 'characters',
+      instructions: 'Deepen Maya motivations.',
+      actor: { userId: 'test-admin', role: 'ADMIN' },
+    });
+
+    const charCtx = capturedBySection.characters.context_summary as Record<string, unknown>;
+    expect(charCtx.characters).toBeUndefined();
+    expect(charCtx.story_bible).toEqual(seeded.story_bible);
+    expect(charCtx.scene_outline).toBeDefined();
+  });
+
+  it('isolates refinements strictly to the targeted section for characters and claims', async () => {
+    const story = await createStoryProject({
+      title: 'Section Isolation Story',
+      genre: 'psychology',
+      classification: 'fictional',
+    });
+    const seeded = makeSeededDraft(story.id);
+    story.ai_development_draft = structuredClone(seeded);
+    await store.saveStory(story);
+
+    const updatedChar = {
+      ...seeded.characters[0],
+      description: 'Updated analytical protagonist.',
+      motivations: ['truth', 'accountability'],
+    };
+    setStoryDevGeminiCallerForTests(async <T,>() => ({
+      data: { characters: [updatedChar] } as T,
+      model: 'gemini-3.5-flash-lite',
+      modelVersion: 'gemini-3.5-flash-lite',
+      finishReason: 'STOP',
+      attempts: 1,
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 20, totalTokenCount: 40 },
+      latencyMs: 50,
+    }));
+
+    const afterChars = await refineStoryDevelopmentDraft(story.id, {
+      section: 'characters',
+      instructions: 'Sharpen character motivation.',
+      actor: { userId: 'test-admin', role: 'ADMIN' },
+    });
+    expect(afterChars.draft.characters[0].description).toBe('Updated analytical protagonist.');
+    expect(afterChars.draft.story_bible).toEqual(seeded.story_bible);
+    expect(afterChars.draft.brief).toEqual(seeded.brief);
+    expect(afterChars.draft.scene_outline).toEqual(seeded.scene_outline);
+    expect(afterChars.draft.proposed_claims).toEqual(seeded.proposed_claims);
+
+    const updatedClaim = {
+      id: 'pclaim-new-1',
+      claim_text: 'Fictional framing separates narrative tension from empirical findings.',
+      claim_category: 'creative_addition' as const,
+      reference_ids: [],
+      rationale: 'Replaces outdated claim cleanly.',
+    };
+    setStoryDevGeminiCallerForTests(async <T,>() => ({
+      data: { proposed_claims: [updatedClaim] } as T,
+      model: 'gemini-3.5-flash-lite',
+      modelVersion: 'gemini-3.5-flash-lite',
+      finishReason: 'STOP',
+      attempts: 1,
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 20, totalTokenCount: 40 },
+      latencyMs: 50,
+    }));
+
+    const afterClaims = await refineStoryDevelopmentDraft(story.id, {
+      section: 'claims',
+      instructions: 'Update proposed claim.',
+      actor: { userId: 'test-admin', role: 'ADMIN' },
+    });
+    expect(afterClaims.draft.proposed_claims).toHaveLength(1);
+    expect(afterClaims.draft.proposed_claims[0].id).toMatch(/^pclaim-/);
+    expect(afterClaims.draft.proposed_claims[0]).toMatchObject({
+      claim_text: updatedClaim.claim_text,
+      claim_category: updatedClaim.claim_category,
+      reference_ids: [],
+      rationale: updatedClaim.rationale,
+    });
+    expect(afterClaims.draft.story_bible).toEqual(seeded.story_bible);
+    expect(afterClaims.draft.brief).toEqual(seeded.brief);
+    expect(afterClaims.draft.scene_outline).toEqual(seeded.scene_outline);
+    expect(afterClaims.draft.characters).toEqual(afterChars.draft.characters);
   });
 });

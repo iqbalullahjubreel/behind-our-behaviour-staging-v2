@@ -156,6 +156,8 @@ const VALID_SECTIONS = new Set<StoryDevSection>([
   'claims',
 ]);
 
+export const MAX_REFINEMENT_INSTRUCTION_LENGTH = 6_000;
+
 const CLAIM_CATEGORY_ENUM = ['documented_fact', 'interpretation', 'hypothesis', 'creative_addition'];
 
 const BRIEF_SCHEMA: Record<string, unknown> = {
@@ -930,10 +932,17 @@ export async function refineStoryDevelopmentDraft(
     );
   }
   const section = rawSection as StoryDevSection;
-  const instructions = cleanStr(input.instructions, 800);
-  if (!instructions) {
+  const rawInstructions = typeof input.instructions === 'string' ? input.instructions.trim() : '';
+  if (!rawInstructions) {
     throw new StoryDevelopmentError('Refinement instructions are required.', 400);
   }
+  if (rawInstructions.length > MAX_REFINEMENT_INSTRUCTION_LENGTH) {
+    throw new StoryDevelopmentError(
+      `Refinement instructions exceed the maximum length of ${MAX_REFINEMENT_INSTRUCTION_LENGTH.toLocaleString()} characters (received ${rawInstructions.length.toLocaleString()}). Please shorten your instructions and try again.`,
+      400,
+    );
+  }
+  const instructions = rawInstructions;
 
   const caller = customStoryDevGeminiCallerForTests ?? generateGeminiJson;
   const validRefs = Array.from(getValidReferenceSet(story));
@@ -948,33 +957,80 @@ export async function refineStoryDevelopmentDraft(
     claims: existing.proposed_claims,
   };
 
+  const contextSummary: Record<string, unknown> = {
+    genre: story.genre,
+    tone: existing.tone,
+    pacing: existing.pacing,
+    style: existing.style,
+    structure_type: story.structure_type,
+    story_classification: story.classification,
+  };
+  if (section !== 'brief') {
+    contextSummary.brief = {
+      premise: existing.brief.premise,
+      audience_promise: existing.brief.audience_promise,
+      opening_hook: existing.brief.opening_hook,
+      central_conflict: existing.brief.central_conflict,
+      stakes: existing.brief.stakes,
+      escalation: existing.brief.escalation,
+      major_revelations_or_twists: existing.brief.major_revelations_or_twists,
+      ending_and_payoff: existing.brief.ending_and_payoff,
+      unresolved_questions_or_cliffhangers: existing.brief.unresolved_questions_or_cliffhangers,
+    };
+  }
+  if (section !== 'bible') {
+    contextSummary.story_bible = {
+      world_description: existing.story_bible.world_description,
+      setting: existing.story_bible.setting,
+      rules_and_constraints: existing.story_bible.rules_and_constraints,
+      themes: existing.story_bible.themes,
+      continuity_notes: existing.story_bible.continuity_notes,
+    };
+  }
+  if (section !== 'characters' && existing.characters.length > 0) {
+    contextSummary.characters = existing.characters.map((c) => ({
+      name: c.name,
+      description: c.description,
+      history: c.history,
+      motivations: c.motivations,
+      goals: c.goals,
+      personality_traits: c.personality_traits,
+      relationship_notes: c.relationship_notes,
+      continuity_constraints: c.continuity_constraints,
+    }));
+  }
+  if (section !== 'scene_outline' && existing.scene_outline.length > 0) {
+    contextSummary.scene_outline = existing.scene_outline.map((b) => ({
+      beat_number: b.beat_number,
+      title: b.title,
+      duration_seconds: b.duration_seconds,
+      summary: b.summary,
+      claim_category: b.claim_category,
+      source_reference_ids: b.source_reference_ids,
+    }));
+  }
+
   const systemInstruction = [
     `You are refining ONLY the "${section}" section ("${targetKey}") of an AI story development proposal for Behind Our Behaviour.`,
+    'Follow every specific requirement in refinement_instructions thoroughly; replace generic entries with concrete, enforceable story details grounded in context_summary and refinement_instructions when requested.',
     'Preserve factual integrity, NEVER invent reference IDs, and keep documented facts separate from interpretations, hypotheses, and creative additions.',
     isDocReal
       ? 'This story is documented_real: do not introduce fictional characters or dramatized plot twists.'
       : 'Keep fictionalized framing clearly separated from documented facts.',
     `Return strict JSON containing ONLY the single top-level key "${targetKey}" matching the response schema.`,
-    'Keep strings concise and properly JSON-escaped.',
+    'Ensure all JSON strings are properly escaped.',
   ].join(' ');
 
   const prompt = JSON.stringify({
     story_title: story.title,
+    story_genre: story.genre,
     story_classification: story.classification,
     structure_type: story.structure_type,
     valid_reference_ids: validRefs,
     section_to_refine: section,
     refinement_instructions: instructions,
     current_section: { [targetKey]: currentSectionData[section] },
-    context_summary: {
-      premise: existing.brief.premise,
-      central_conflict: existing.brief.central_conflict,
-      themes: existing.story_bible.themes,
-      character_names: existing.characters.map((c) => c.name),
-      tone: existing.tone,
-      pacing: existing.pacing,
-      style: existing.style,
-    },
+    context_summary: contextSummary,
   });
 
   let response: GeminiJsonResponse<Record<string, unknown>>;

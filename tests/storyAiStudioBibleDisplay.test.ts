@@ -139,4 +139,19 @@ describe('StoryAiStudioTab — Story Bible proposal display', () => {
     expect(htmlMissing).not.toContain('<ul');
     expect(htmlMissing).not.toContain('undefined');
   });
+
+  it('renders a multiline refinement textarea with a 6,000-character counter and disables Refine when empty', () => {
+    const html = renderTab(makeDraft());
+
+    // Multiline textarea with aria-label (no silent maxLength truncation)
+    expect(html).toContain('<textarea');
+    expect(html).toContain('aria-label="Refinement instructions"');
+    expect(html).not.toMatch(/<textarea[^>]*maxlength=/i);
+
+    // Live character counter with 6,000 limit
+    expect(html).toContain('0 / 6,000 characters');
+
+    // Refine button is disabled when instructions are empty
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Refine<\/button>/);
+  });
 });

@@ -163,6 +163,8 @@ const APPLY_SECTION_OPTIONS = [
   { key: 'claims', label: 'Factual Claims' },
 ] as const;
 
+const MAX_REFINEMENT_INSTRUCTION_LENGTH = 6_000;
+
 export function StoryAiStudioTab({
   storyId,
   storyClassification,
@@ -252,8 +254,15 @@ export function StoryAiStudioTab({
   };
 
   const handleRefineSection = async () => {
-    if (!refineInstructions.trim()) {
+    const trimmed = refineInstructions.trim();
+    if (!trimmed) {
       onError('Enter refinement instructions first.');
+      return;
+    }
+    if (trimmed.length > MAX_REFINEMENT_INSTRUCTION_LENGTH) {
+      onError(
+        `Refinement instructions exceed the maximum length of ${MAX_REFINEMENT_INSTRUCTION_LENGTH.toLocaleString()} characters (${trimmed.length.toLocaleString()} entered). Please shorten them before refining.`,
+      );
       return;
     }
     setBusyAction('refine');
@@ -263,7 +272,7 @@ export function StoryAiStudioTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           section: refineSection,
-          instructions: refineInstructions.trim(),
+          instructions: trimmed,
         }),
       });
       const data = await res.json();
@@ -809,9 +818,10 @@ export function StoryAiStudioTab({
               <div className="grid gap-3 md:grid-cols-2 border-t border-stone-200 pt-3">
                 {/* Targeted Section Refinement */}
                 <div className="space-y-2">
-                  <div className="font-semibold text-stone-800">Refine One Section</div>
-                  <div className="flex gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-stone-800">Refine One Section</div>
                     <select
+                      aria-label="Section to refine"
                       value={refineSection}
                       onChange={(e) => setRefineSection(e.target.value)}
                       className="rounded border border-stone-300 bg-white px-2 py-1 text-xs"
@@ -823,16 +833,40 @@ export function StoryAiStudioTab({
                       <option value="scene_outline">Scene Outline</option>
                       <option value="claims">Claims</option>
                     </select>
-                    <input
-                      type="text"
-                      value={refineInstructions}
-                      onChange={(e) => setRefineInstructions(e.target.value)}
-                      placeholder="e.g., tighten the twist and keep tone calmer"
-                      className="flex-1 rounded border border-stone-300 bg-white px-2 py-1 text-xs"
-                    />
+                  </div>
+                  <textarea
+                    rows={4}
+                    aria-label="Refinement instructions"
+                    value={refineInstructions}
+                    onChange={(e) => setRefineInstructions(e.target.value)}
+                    placeholder="Enter detailed refinement instructions (up to 6,000 characters)..."
+                    className={`w-full rounded border bg-white px-2.5 py-1.5 text-xs leading-relaxed ${
+                      refineInstructions.trim().length > MAX_REFINEMENT_INSTRUCTION_LENGTH
+                        ? 'border-red-400 focus:border-red-500 focus:outline-none'
+                        : 'border-stone-300'
+                    }`}
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span
+                      className={`text-[11px] ${
+                        refineInstructions.trim().length > MAX_REFINEMENT_INSTRUCTION_LENGTH
+                          ? 'font-medium text-red-700'
+                          : 'text-stone-500'
+                      }`}
+                    >
+                      {refineInstructions.trim().length.toLocaleString()} /{' '}
+                      {MAX_REFINEMENT_INSTRUCTION_LENGTH.toLocaleString()} characters
+                      {refineInstructions.trim().length > MAX_REFINEMENT_INSTRUCTION_LENGTH
+                        ? ' — exceeds limit'
+                        : ''}
+                    </span>
                     <button
                       type="button"
-                      disabled={busyAction !== null}
+                      disabled={
+                        busyAction !== null ||
+                        refineInstructions.trim().length === 0 ||
+                        refineInstructions.trim().length > MAX_REFINEMENT_INSTRUCTION_LENGTH
+                      }
                       onClick={() => void handleRefineSection()}
                       className="inline-flex items-center gap-1 rounded border border-stone-300 bg-white px-2.5 py-1 text-xs font-medium hover:bg-stone-100 disabled:opacity-50"
                     >
