@@ -143,6 +143,7 @@ interface CreatorPatternOption {
 interface StoryAiStudioTabProps {
   storyId: string;
   storyClassification: 'fictional' | 'documented_real' | 'inspired_by_real_events';
+  storyStructureType?: 'standalone' | 'series';
   workflowStatus: string;
   canWrite: boolean;
   aiDevelopmentDraft: StoryDevDraftView | null | undefined;
@@ -173,6 +174,7 @@ const MAX_REFINEMENT_INSTRUCTION_LENGTH = 6_000;
 export function StoryAiStudioTab({
   storyId,
   storyClassification,
+  storyStructureType = 'standalone',
   workflowStatus,
   canWrite,
   aiDevelopmentDraft,
@@ -182,6 +184,15 @@ export function StoryAiStudioTab({
   onNotice,
   onError,
 }: StoryAiStudioTabProps) {
+  const isSectionEligible = useCallback(
+    (key: string): boolean => {
+      if (key === 'episodes') return storyStructureType === 'series';
+      if (key === 'characters') return storyClassification !== 'documented_real';
+      return true;
+    },
+    [storyClassification, storyStructureType],
+  );
+
   const [tone, setTone] = useState('tense');
   const [pacing, setPacing] = useState<'slow-burn' | 'balanced' | 'fast-hook'>('balanced');
   const [style, setStyle] = useState(
@@ -195,13 +206,19 @@ export function StoryAiStudioTab({
   const [selectedPatternIds, setSelectedPatternIds] = useState<string[]>([]);
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [applySections, setApplySections] = useState<string[]>(['brief', 'bible', 'episodes']);
+  const [applySections, setApplySections] = useState<string[]>(() =>
+    storyStructureType === 'series' ? ['brief', 'bible', 'episodes'] : ['brief', 'bible'],
+  );
   const [ackDraftAi, setAckDraftAi] = useState(false);
 
   const [refineSection, setRefineSection] = useState('brief');
   const [refineInstructions, setRefineInstructions] = useState('');
 
   const [sceneRefineMap, setSceneRefineMap] = useState<Record<number, string>>({});
+
+  useEffect(() => {
+    setApplySections((prev) => prev.filter((key) => isSectionEligible(key)));
+  }, [isSectionEligible]);
 
   const loadPatterns = useCallback(async () => {
     try {
@@ -227,6 +244,7 @@ export function StoryAiStudioTab({
   };
 
   const toggleApplySection = (key: string) => {
+    if (!isSectionEligible(key)) return;
     setApplySections((prev) =>
       prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key],
     );
@@ -313,8 +331,9 @@ export function StoryAiStudioTab({
   };
 
   const handleApplyDraft = async () => {
-    if (applySections.length === 0) {
-      onError('Select at least one section to apply.');
+    const eligibleSections = applySections.filter((key) => isSectionEligible(key));
+    if (eligibleSections.length === 0) {
+      onError('Select at least one eligible section to apply.');
       return;
     }
     setBusyAction('apply');
@@ -323,15 +342,23 @@ export function StoryAiStudioTab({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sections: applySections,
+          sections: eligibleSections,
           acknowledgeDraftAi: ackDraftAi,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to apply AI story proposal.');
       onStoryUpdated(data.story);
+      const appliedList = Array.isArray(data.applied_sections)
+        ? data.applied_sections
+        : eligibleSections;
+      const warnings = Array.isArray(data.apply_warnings) ? data.apply_warnings : [];
+      const warningSuffix =
+        warnings.length > 0 ? ` Notes: ${warnings.join(' | ')}` : '';
       onNotice(
-        `Applied ${applySections.join(', ')} to story. Any prior approval was invalidated for fresh review.`,
+        appliedList.length > 0
+          ? `Applied ${appliedList.join(', ')} to story. Any prior approval was invalidated for fresh review.${warningSuffix}`
+          : `No sections were applied.${warningSuffix}`,
       );
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to apply AI story proposal.');
@@ -1008,19 +1035,34 @@ export function StoryAiStudioTab({
                     Selectively Apply to Story Record
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {APPLY_SECTION_OPTIONS.map((opt) => (
-                      <label
-                        key={opt.key}
-                        className="inline-flex items-center gap-1 text-[11px] text-stone-700"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={applySections.includes(opt.key)}
-                          onChange={() => toggleApplySection(opt.key)}
-                        />
-                        {opt.label}
-                      </label>
-                    ))}
+                    {APPLY_SECTION_OPTIONS.map((opt) => {
+                      const eligible = isSectionEligible(opt.key);
+                      const hint =
+                        opt.key === 'episodes' && !eligible
+                          ? ' (series only)'
+                          : opt.key === 'characters' && !eligible
+                            ? ' (disallowed for documented_real)'
+                            : '';
+                      return (
+                        <label
+                          key={opt.key}
+                          className={`inline-flex items-center gap-1 text-[11px] ${
+                            eligible ? 'text-stone-700' : 'text-stone-400 cursor-not-allowed'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={!eligible}
+                            checked={eligible && applySections.includes(opt.key)}
+                            onChange={() => toggleApplySection(opt.key)}
+                          />
+                          <span>
+                            {opt.label}
+                            {hint}
+                          </span>
+                        </label>
+                      );
+                    })}
                   </div>
                   {aiDevelopmentDraft.review_status !== 'reviewed' && (
                     <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-800">

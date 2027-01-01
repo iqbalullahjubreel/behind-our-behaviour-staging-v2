@@ -2432,6 +2432,7 @@ export function StoryStudioPanel({
             <StoryAiStudioTab
               storyId={activeStory.id}
               storyClassification={activeStory.classification}
+              storyStructureType={activeStory.structure_type}
               workflowStatus={activeStory.workflow_status}
               canWrite={canWrite}
               aiDevelopmentDraft={activeStory.ai_development_draft as never}

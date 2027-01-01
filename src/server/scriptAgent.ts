@@ -96,12 +96,135 @@ export class ScriptAgentError extends Error {
   }
 }
 
+export const MAX_SCRIPT_REFINEMENT_INSTRUCTION_LENGTH = 6_000;
+
 const VALID_CLAIM_CATS = new Set<StoryClaimCategory>([
   'documented_fact',
   'interpretation',
   'hypothesis',
   'creative_addition',
 ]);
+
+const CLAIM_CATEGORY_ENUM = ['documented_fact', 'interpretation', 'hypothesis', 'creative_addition'];
+
+const DIALOGUE_ITEM_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: ['speaker', 'line', 'emotion'],
+  properties: {
+    speaker: { type: 'STRING' },
+    character_id: { type: 'STRING', nullable: true },
+    line: { type: 'STRING' },
+    emotion: { type: 'STRING' },
+  },
+};
+
+export const SCRIPT_SCENE_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: [
+    'title',
+    'duration_seconds',
+    'location',
+    'camera_direction',
+    'mood',
+    'emotional_beat',
+    'curiosity_loop',
+    'narration_direction',
+    'narration',
+    'dialogue',
+    'caption_text',
+    'visual_prompt',
+    'sfx_cue',
+    'character_ids',
+    'source_reference_ids',
+    'claim_category',
+  ],
+  properties: {
+    scene_number: { type: 'INTEGER' },
+    title: { type: 'STRING' },
+    duration_seconds: { type: 'INTEGER' },
+    location: { type: 'STRING' },
+    camera_direction: { type: 'STRING' },
+    mood: { type: 'STRING' },
+    emotional_beat: { type: 'STRING' },
+    curiosity_loop: { type: 'STRING' },
+    narration_direction: { type: 'STRING' },
+    narration: { type: 'STRING' },
+    dialogue: { type: 'ARRAY', items: DIALOGUE_ITEM_SCHEMA },
+    caption_text: { type: 'STRING' },
+    visual_prompt: { type: 'STRING' },
+    sfx_cue: { type: 'STRING' },
+    character_ids: { type: 'ARRAY', items: { type: 'STRING' } },
+    source_reference_ids: { type: 'ARRAY', items: { type: 'STRING' } },
+    claim_category: { type: 'STRING', enum: CLAIM_CATEGORY_ENUM },
+  },
+};
+
+export const SCRIPT_DRAFT_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  required: ['title', 'hook', 'scenes'],
+  properties: {
+    title: { type: 'STRING' },
+    hook: { type: 'STRING' },
+    opening_beat: { type: 'STRING' },
+    twist_or_revelation: { type: 'STRING' },
+    ending_payoff: { type: 'STRING' },
+    cliffhanger_or_cta: { type: 'STRING' },
+    follow_up_opportunity: { type: 'STRING' },
+    emotional_progression: { type: 'ARRAY', items: { type: 'STRING' } },
+    scenes: { type: 'ARRAY', items: SCRIPT_SCENE_SCHEMA },
+  },
+};
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function validateScriptDraftResponse(raw: unknown): Record<string, unknown> {
+  if (!isPlainObject(raw)) {
+    throw new Error('Expected JSON object response.');
+  }
+  if (!Array.isArray(raw.scenes) || raw.scenes.length === 0) {
+    throw new Error('Script response must contain a non-empty scenes array.');
+  }
+  for (let i = 0; i < raw.scenes.length; i++) {
+    const s = raw.scenes[i];
+    if (!isPlainObject(s)) {
+      throw new Error(`Script scene[${i}] must be a JSON object.`);
+    }
+    if (typeof s.title !== 'string' && typeof s.narration !== 'string') {
+      throw new Error(`Script scene[${i}] must include a string title or narration.`);
+    }
+    if (s.dialogue !== undefined && !Array.isArray(s.dialogue)) {
+      throw new Error(`Script scene[${i}].dialogue must be an array.`);
+    }
+    if (s.source_reference_ids !== undefined && !Array.isArray(s.source_reference_ids)) {
+      throw new Error(`Script scene[${i}].source_reference_ids must be an array.`);
+    }
+    if (s.character_ids !== undefined && !Array.isArray(s.character_ids)) {
+      throw new Error(`Script scene[${i}].character_ids must be an array.`);
+    }
+  }
+  return raw;
+}
+
+function validateRefinedSceneResponse(raw: unknown): Record<string, unknown> {
+  if (!isPlainObject(raw)) {
+    throw new Error('Expected JSON object for refined scene.');
+  }
+  if (typeof raw.title !== 'string' && typeof raw.narration !== 'string') {
+    throw new Error('Refined scene must include a string title or narration.');
+  }
+  if (raw.dialogue !== undefined && !Array.isArray(raw.dialogue)) {
+    throw new Error('Refined scene dialogue must be an array.');
+  }
+  if (raw.source_reference_ids !== undefined && !Array.isArray(raw.source_reference_ids)) {
+    throw new Error('Refined scene source_reference_ids must be an array.');
+  }
+  if (raw.character_ids !== undefined && !Array.isArray(raw.character_ids)) {
+    throw new Error('Refined scene character_ids must be an array.');
+  }
+  return raw;
+}
 
 type GeminiCaller = <T = unknown>(request: GeminiJsonRequest<T>) => Promise<GeminiJsonResponse<T>>;
 let customScriptGeminiCallerForTests: GeminiCaller | null = null;
@@ -290,19 +413,13 @@ export async function generateScriptDraftWithAi(
     response = await caller({
       systemInstruction,
       prompt,
+      responseSchema: SCRIPT_DRAFT_SCHEMA,
       temperature: 0.65,
+      maxOutputTokens: 4096,
       timeoutMs: 60_000,
+      retryOnInvalidJson: true,
       env: options?.env,
-      validate: (raw) => {
-        if (!raw || typeof raw !== 'object') {
-          throw new Error('Expected JSON object response.');
-        }
-        const obj = raw as Record<string, unknown>;
-        if (!Array.isArray(obj.scenes) || obj.scenes.length === 0) {
-          throw new Error('Script response must contain a non-empty scenes array.');
-        }
-        return obj;
-      },
+      validate: validateScriptDraftResponse,
     });
   } catch (err) {
     // Never silently fall back to generic thriller templates!
@@ -423,10 +540,17 @@ export async function refineScriptSceneWithAi(
   if (targetIdx < 0) {
     throw new ScriptAgentError(`Scene ${sceneNumber} not found in script draft.`, 404);
   }
-  const instructions = cleanStr(input.instructions, 700);
-  if (!instructions) {
+  const rawInstructions = typeof input.instructions === 'string' ? input.instructions.trim() : '';
+  if (!rawInstructions) {
     throw new ScriptAgentError('Refinement instructions are required.', 400);
   }
+  if (rawInstructions.length > MAX_SCRIPT_REFINEMENT_INSTRUCTION_LENGTH) {
+    throw new ScriptAgentError(
+      `Refinement instructions exceed the maximum length of ${MAX_SCRIPT_REFINEMENT_INSTRUCTION_LENGTH.toLocaleString()} characters (received ${rawInstructions.length.toLocaleString()}). Please shorten your instructions and try again.`,
+      400,
+    );
+  }
+  const instructions = rawInstructions;
 
   const validRefSet = getValidRefSet(story);
   const validCharSet = new Set(story.characters.map((c) => c.id));
@@ -445,15 +569,16 @@ export async function refineScriptSceneWithAi(
         next_scene: existing.scenes[targetIdx + 1] ?? null,
         instructions,
       }),
+      responseSchema: SCRIPT_SCENE_SCHEMA,
       temperature: 0.6,
+      maxOutputTokens: 2048,
       timeoutMs: 60_000,
+      retryOnInvalidJson: true,
       env: input.env,
-      validate: (raw) => {
-        if (!raw || typeof raw !== 'object') throw new Error('Expected JSON object for refined scene.');
-        return raw as Record<string, unknown>;
-      },
+      validate: validateRefinedSceneResponse,
     });
   } catch (err) {
+    // Existing script draft MUST remain untouched whenever refinement fails
     if (err instanceof GeminiClientError) {
       throw new ScriptAgentError(err.message, err.statusCode);
     }
@@ -474,29 +599,31 @@ export async function refineScriptSceneWithAi(
     flagged,
   );
 
-  existing.scenes[targetIdx] = refinedScene;
-  const allText = existing.scenes
+  const nextDraft: AiScriptDraft = structuredClone(existing);
+  nextDraft.scenes[targetIdx] = refinedScene;
+  const allText = nextDraft.scenes
     .map((s) => `${s.narration} ${s.dialogue.map((d) => d.line).join(' ')}`)
     .join(' ');
-  existing.word_count = countWords(allText);
-  existing.estimated_duration_seconds = existing.scenes.reduce((sum, s) => sum + s.duration_seconds, 0);
-  existing.originality_check = checkTextOriginalityAgainstStudies(allText);
-  existing.flagged_citations = [...existing.flagged_citations, ...flagged].slice(-20);
-  existing.revision += 1;
-  existing.review_status = 'draft';
-  existing.reviewed_by = null;
-  existing.reviewed_at = null;
-  existing.updated_at = new Date().toISOString();
-  existing.usage = {
-    prompt_tokens: existing.usage.prompt_tokens + response.usageMetadata.promptTokenCount,
-    output_tokens: existing.usage.output_tokens + response.usageMetadata.candidatesTokenCount,
-    total_tokens: existing.usage.total_tokens + response.usageMetadata.totalTokenCount,
-    latency_ms: existing.usage.latency_ms + response.latencyMs,
+  nextDraft.word_count = countWords(allText);
+  nextDraft.estimated_duration_seconds = nextDraft.scenes.reduce((sum, s) => sum + s.duration_seconds, 0);
+  nextDraft.originality_check = checkTextOriginalityAgainstStudies(allText);
+  nextDraft.flagged_citations = [...nextDraft.flagged_citations, ...flagged].slice(-20);
+  nextDraft.revision += 1;
+  nextDraft.review_status = 'draft';
+  nextDraft.reviewed_by = null;
+  nextDraft.reviewed_at = null;
+  nextDraft.updated_at = new Date().toISOString();
+  nextDraft.usage = {
+    prompt_tokens: nextDraft.usage.prompt_tokens + response.usageMetadata.promptTokenCount,
+    output_tokens: nextDraft.usage.output_tokens + response.usageMetadata.candidatesTokenCount,
+    total_tokens: nextDraft.usage.total_tokens + response.usageMetadata.totalTokenCount,
+    latency_ms: nextDraft.usage.latency_ms + response.latencyMs,
   };
 
-  story.updated_at = existing.updated_at;
+  story.ai_script_draft = nextDraft;
+  story.updated_at = nextDraft.updated_at;
   const saved = await store.saveStory(story);
-  return { story: saved, scriptDraft: existing };
+  return { story: saved, scriptDraft: nextDraft };
 }
 
 export async function reviewScriptDraft(

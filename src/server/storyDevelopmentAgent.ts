@@ -1397,6 +1397,92 @@ export async function patchStoryDevelopmentDraft(
   return { story: saved, draft };
 }
 
+const APPLICABLE_SECTIONS = new Set<StoryDevSection>([
+  'brief',
+  'bible',
+  'characters',
+  'episodes',
+  'claims',
+]);
+
+function mergeUniqueStrings(existing: string[], incoming: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of [...existing, ...incoming]) {
+    const trimmed = typeof item === 'string' ? item.trim() : '';
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function inferRelationshipType(note: string): string {
+  const lower = note.toLowerCase();
+  if (/\b(brother|sister|sibling|mother|father|parent|family|daughter|son|twin|spouse|wife|husband)\b/.test(lower)) {
+    return 'family';
+  }
+  if (/\b(enemy|rival|antagonist|adversary|betray\w*|frame\w*|oppos\w*|threat\w*|distrust\w*)\b/.test(lower)) {
+    return 'adversary';
+  }
+  if (/\b(mentor|partner|colleague|coworker|boss|executive|employee|manager|business)\b/.test(lower)) {
+    return 'professional';
+  }
+  if (/\b(ally|friend|confidant|protector|protective|support\w*|trust\w*)\b/.test(lower)) {
+    return 'ally';
+  }
+  return 'connected';
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findReferencedCharacters(
+  note: string,
+  ownerId: string,
+  allCharacters: StoryProject['characters'],
+): StoryProject['characters'] {
+  const candidates = allCharacters.filter((c) => c.id !== ownerId);
+  const matched: StoryProject['characters'] = [];
+  const matchedIds = new Set<string>();
+
+  // Count first-name frequency across all characters so ambiguous first names do not falsely match
+  const firstNameCounts = new Map<string, number>();
+  for (const c of allCharacters) {
+    const first = c.name.trim().split(/\s+/)[0]?.toLowerCase();
+    if (first && first.length >= 2) {
+      firstNameCounts.set(first, (firstNameCounts.get(first) ?? 0) + 1);
+    }
+  }
+
+  for (const target of candidates) {
+    const fullName = target.name.trim();
+    if (!fullName) continue;
+    const fullPattern = new RegExp(`\\b${escapeRegExp(fullName)}\\b`, 'i');
+    if (fullPattern.test(note)) {
+      matched.push(target);
+      matchedIds.add(target.id);
+      continue;
+    }
+    const firstName = fullName.split(/\s+/)[0] ?? '';
+    if (
+      firstName.length >= 3 &&
+      (firstNameCounts.get(firstName.toLowerCase()) ?? 0) === 1
+    ) {
+      const firstPattern = new RegExp(`\\b${escapeRegExp(firstName)}\\b`, 'i');
+      if (firstPattern.test(note) && !matchedIds.has(target.id)) {
+        matched.push(target);
+        matchedIds.add(target.id);
+      }
+    }
+  }
+
+  return matched;
+}
+
 export async function applyStoryDevelopmentDraft(
   storyId: string,
   input: {
@@ -1407,6 +1493,7 @@ export async function applyStoryDevelopmentDraft(
 ): Promise<{
   story: StoryProject;
   applied_sections: StoryDevSection[];
+  apply_warnings: string[];
   continuity_report: ReturnType<typeof buildContinuityReport>;
 }> {
   let story: StoryProject;
@@ -1420,20 +1507,51 @@ export async function applyStoryDevelopmentDraft(
     throw new StoryDevelopmentError('No AI story development draft exists to apply.', 400);
   }
 
-  const requestedSections = Array.isArray(input.sections)
+  const rawRequested = Array.isArray(input.sections)
     ? Array.from(
         new Set(
           input.sections
             .filter((s): s is string => typeof s === 'string')
             .map((s) => s.trim())
-            .filter((s): s is StoryDevSection => VALID_SECTIONS.has(s as StoryDevSection)),
+            .filter(Boolean),
         ),
       )
     : [];
 
-  if (requestedSections.length === 0) {
+  if (rawRequested.length === 0) {
     throw new StoryDevelopmentError(
       'Select at least one section to apply (brief, bible, characters, episodes, claims).',
+      400,
+    );
+  }
+
+  if (rawRequested.includes('scene_outline')) {
+    throw new StoryDevelopmentError(
+      'Section "scene_outline" cannot be applied directly to manual story records yet. Remove "scene_outline" from sections and apply supported sections (brief, bible, characters, episodes, claims).',
+      400,
+    );
+  }
+
+  const unknownSections = rawRequested.filter((s) => !APPLICABLE_SECTIONS.has(s as StoryDevSection));
+  if (unknownSections.length > 0) {
+    throw new StoryDevelopmentError(
+      `Unsupported section(s): ${unknownSections.join(', ')}. Expected brief, bible, characters, episodes, or claims.`,
+      400,
+    );
+  }
+
+  const requestedSections = rawRequested as StoryDevSection[];
+
+  if (requestedSections.includes('episodes') && story.structure_type !== 'series') {
+    throw new StoryDevelopmentError(
+      'Episodes cannot be applied to a standalone story. Switch structure_type to "series" before applying episodes.',
+      400,
+    );
+  }
+
+  if (requestedSections.includes('characters') && story.classification === 'documented_real') {
+    throw new StoryDevelopmentError(
+      'Fictionalized AI characters cannot be applied to a documented_real story.',
       400,
     );
   }
@@ -1447,6 +1565,8 @@ export async function applyStoryDevelopmentDraft(
 
   const now = new Date().toISOString();
   const primaryDossierId = story.research_integration.linked_dossier_ids[0] ?? null;
+  const actuallyApplied: StoryDevSection[] = [];
+  const applyWarnings: string[] = [];
 
   for (const sec of requestedSections) {
     if (sec === 'brief') {
@@ -1467,6 +1587,7 @@ export async function applyStoryDevelopmentDraft(
           draft.brief.unresolved_questions_or_cliffhangers ||
           story.brief.unresolved_questions_or_cliffhangers,
       };
+      actuallyApplied.push('brief');
     } else if (sec === 'bible') {
       story.story_bible = {
         ...story.story_bible,
@@ -1480,56 +1601,147 @@ export async function applyStoryDevelopmentDraft(
           draft.story_bible.themes.length > 0
             ? draft.story_bible.themes
             : story.story_bible.themes,
-        continuity_notes: Array.from(
-          new Set([...story.story_bible.continuity_notes, ...draft.story_bible.continuity_notes]),
+        continuity_notes: mergeUniqueStrings(
+          story.story_bible.continuity_notes,
+          draft.story_bible.continuity_notes,
         ),
       };
-    } else if (sec === 'characters' && story.classification !== 'documented_real') {
-      const existingNames = new Set(story.characters.map((c) => c.name.toLowerCase()));
+      actuallyApplied.push('bible');
+    } else if (sec === 'characters') {
+      // Pass 1: Deterministic update-or-create matched by case-insensitive character name, preserving IDs & manual data
+      const matchedPairs: Array<{
+        draftChar: DevelopedCharacterDraft;
+        targetChar: StoryProject['characters'][number];
+      }> = [];
+
       for (const ch of draft.characters) {
-        if (existingNames.has(ch.name.toLowerCase())) continue;
-        story.characters.push({
-          id: `char-${randomUUID().slice(0, 10)}`,
-          name: ch.name,
-          description: ch.description,
-          visual_appearance: ch.visual_appearance,
-          personality_traits: ch.personality_traits,
-          motivations: ch.motivations,
-          goals: ch.goals,
-          relationships: [],
-          history: ch.history,
-          important_events: [],
-          development_over_time: [],
-          continuity_constraints: ch.continuity_constraints,
-          is_fictionalized: true,
-          created_at: now,
-          updated_at: now,
-        });
-        existingNames.add(ch.name.toLowerCase());
-        if (!story.research_integration.fictionalized_elements.includes(`Fictionalized character: ${ch.name}`)) {
-          story.research_integration.fictionalized_elements.push(
-            `Fictionalized character: ${ch.name}`,
+        const normalizedName = ch.name.trim().toLowerCase();
+        if (!normalizedName) continue;
+        const existingIdx = story.characters.findIndex(
+          (c) => c.name.trim().toLowerCase() === normalizedName,
+        );
+        if (existingIdx >= 0) {
+          const current = story.characters[existingIdx];
+          current.description = ch.description.trim() || current.description;
+          current.visual_appearance = ch.visual_appearance?.trim() || current.visual_appearance;
+          current.history = ch.history.trim() || current.history;
+          current.personality_traits = mergeUniqueStrings(
+            current.personality_traits,
+            ch.personality_traits,
           );
+          current.motivations = mergeUniqueStrings(current.motivations, ch.motivations);
+          current.goals = mergeUniqueStrings(current.goals, ch.goals);
+          current.continuity_constraints = mergeUniqueStrings(
+            current.continuity_constraints,
+            ch.continuity_constraints,
+          );
+          current.updated_at = now;
+          matchedPairs.push({ draftChar: ch, targetChar: current });
+        } else {
+          const created: StoryProject['characters'][number] = {
+            id: `char-${randomUUID().slice(0, 10)}`,
+            name: ch.name.trim(),
+            description: ch.description,
+            visual_appearance: ch.visual_appearance,
+            personality_traits: [...ch.personality_traits],
+            motivations: [...ch.motivations],
+            goals: [...ch.goals],
+            relationships: [],
+            history: ch.history,
+            important_events: [],
+            development_over_time: [],
+            continuity_constraints: [...ch.continuity_constraints],
+            is_fictionalized: true,
+            created_at: now,
+            updated_at: now,
+          };
+          story.characters.push(created);
+          matchedPairs.push({ draftChar: ch, targetChar: created });
+          if (
+            !story.research_integration.fictionalized_elements.includes(
+              `Fictionalized character: ${created.name}`,
+            )
+          ) {
+            story.research_integration.fictionalized_elements.push(
+              `Fictionalized character: ${created.name}`,
+            );
+          }
         }
       }
-    } else if (sec === 'episodes' && story.structure_type === 'series') {
-      const existingNums = new Set(story.episodes.map((e) => e.episode_number));
+
+      // Pass 2: Map AI relationship_notes onto CharacterRelationship[] without dropping unmapped notes silently
+      for (const { draftChar, targetChar } of matchedPairs) {
+        const notes = Array.isArray(draftChar.relationship_notes)
+          ? draftChar.relationship_notes
+          : [];
+        for (const rawNote of notes) {
+          const note = rawNote.trim();
+          if (!note) continue;
+          const refs = findReferencedCharacters(note, targetChar.id, story.characters);
+          if (refs.length === 0) {
+            applyWarnings.push(
+              `Character "${targetChar.name}": relationship note could not be mapped to another character ID and was left in the AI proposal: "${note}".`,
+            );
+            continue;
+          }
+          for (const refChar of refs) {
+            const existingRel = targetChar.relationships.find(
+              (r) =>
+                r.target_character_id === refChar.id &&
+                r.description.trim().toLowerCase() === note.toLowerCase(),
+            );
+            if (!existingRel) {
+              targetChar.relationships.push({
+                target_character_id: refChar.id,
+                relation_type: inferRelationshipType(note),
+                description: note,
+              });
+            }
+          }
+        }
+      }
+
+      if (matchedPairs.length > 0) {
+        actuallyApplied.push('characters');
+      } else {
+        applyWarnings.push('No AI draft characters were available to apply.');
+      }
+    } else if (sec === 'episodes') {
+      // Deterministic update-or-create matched by episode_number, preserving IDs & manual links
+      let touched = 0;
       for (const ep of draft.episodes) {
-        if (existingNums.has(ep.episode_number)) continue;
-        story.episodes.push({
-          id: `ep-${randomUUID().slice(0, 10)}`,
-          episode_number: ep.episode_number,
-          title: ep.title,
-          arc_id: null,
-          summary: ep.summary,
-          previous_episode_id: null,
-          next_episode_id: null,
-          unresolved_plot_points: ep.unresolved_plot_points,
-          character_ids: [],
-          continuity_references: [],
-          created_at: now,
-          updated_at: now,
-        });
+        const existingIdx = story.episodes.findIndex((e) => e.episode_number === ep.episode_number);
+        if (existingIdx >= 0) {
+          const current = story.episodes[existingIdx];
+          current.title = ep.title.trim() || current.title;
+          current.summary = ep.summary.trim() || current.summary;
+          current.unresolved_plot_points = mergeUniqueStrings(
+            current.unresolved_plot_points,
+            ep.unresolved_plot_points,
+          );
+          current.updated_at = now;
+        } else {
+          story.episodes.push({
+            id: `ep-${randomUUID().slice(0, 10)}`,
+            episode_number: ep.episode_number,
+            title: ep.title,
+            arc_id: null,
+            summary: ep.summary,
+            previous_episode_id: null,
+            next_episode_id: null,
+            unresolved_plot_points: [...ep.unresolved_plot_points],
+            character_ids: [],
+            continuity_references: [],
+            created_at: now,
+            updated_at: now,
+          });
+        }
+        touched++;
+      }
+      if (touched > 0) {
+        actuallyApplied.push('episodes');
+      } else {
+        applyWarnings.push('No AI draft episodes were available to apply.');
       }
     } else if (sec === 'claims') {
       const existingTexts = new Set(
@@ -1550,33 +1762,49 @@ export async function applyStoryDevelopmentDraft(
         story.research_integration.factual_claims.push(evaluated);
         existingTexts.add(pc.claim_text.toLowerCase());
       }
+      actuallyApplied.push('claims');
     }
   }
 
-  draft.applied_sections = Array.from(new Set([...draft.applied_sections, ...requestedSections]));
-  draft.updated_at = now;
+  if (actuallyApplied.length > 0) {
+    draft.applied_sections = Array.from(
+      new Set([
+        ...draft.applied_sections.filter((s) => APPLICABLE_SECTIONS.has(s)),
+        ...actuallyApplied,
+      ]),
+    );
+    draft.updated_at = now;
 
-  recordContentRevisionAndInvalidateApproval(
-    story,
-    `Applied AI story development draft sections: ${requestedSections.join(', ')}.`,
-    now,
-  );
-  story.updated_at = now;
-  refreshStoryDerivedFields(story);
-  const saved = await store.saveStory(story);
-  const continuity = buildContinuityReport(saved);
+    recordContentRevisionAndInvalidateApproval(
+      story,
+      `Applied AI story development draft sections: ${actuallyApplied.join(', ')}.`,
+      now,
+    );
+    story.updated_at = now;
+    refreshStoryDerivedFields(story);
+    const saved = await store.saveStory(story);
+    const continuity = buildContinuityReport(saved);
 
-  logEvent({
-    category: 'script',
-    message: `Applied AI development sections (${requestedSections.join(', ')}) to "${saved.title}" (rev v${saved.content_revision}; human approval remains required).`,
-    storyId: saved.id,
-    actor: input.actor,
-  });
+    logEvent({
+      category: 'script',
+      message: `Applied AI development sections (${actuallyApplied.join(', ')}) to "${saved.title}" (rev v${saved.content_revision}; human approval remains required).`,
+      storyId: saved.id,
+      actor: input.actor,
+    });
+
+    return {
+      story: saved,
+      applied_sections: actuallyApplied,
+      apply_warnings: applyWarnings,
+      continuity_report: continuity,
+    };
+  }
 
   return {
-    story: saved,
-    applied_sections: requestedSections,
-    continuity_report: continuity,
+    story,
+    applied_sections: [],
+    apply_warnings: applyWarnings,
+    continuity_report: buildContinuityReport(story),
   };
 }
 
