@@ -8,6 +8,9 @@ const MIGRATION_PATH = path.resolve(
 const STAGE2A3_MIGRATION_PATH = path.resolve(
   'supabase/migrations/202612280002_stage2a3_research_papers_sync_and_backfill.sql',
 );
+const STAGE2A4_MIGRATION_PATH = path.resolve(
+  'supabase/migrations/202612310001_stage2a4_story_upsert_select_grants.sql',
+);
 const CORE_MIGRATION_PATH = path.resolve(
   'supabase/migrations/202612220001_stage2a_durable_core.sql',
 );
@@ -165,7 +168,9 @@ describe('Stage 2A.2 least-privilege service_role table grants migration', () =>
         } else if (method === 'POST') {
           addReq(target, 'INSERT');
           if (rest.includes('resolution=merge-duplicates')) {
+            // PostgreSQL INSERT ... ON CONFLICT DO UPDATE requires both UPDATE and SELECT
             addReq(target, 'UPDATE');
+            addReq(target, 'SELECT');
           }
         } else if (method === 'PATCH') {
           addReq(target, 'UPDATE');
@@ -179,7 +184,12 @@ describe('Stage 2A.2 least-privilege service_role table grants migration', () =>
 
     const migrationSql = fs.readFileSync(MIGRATION_PATH, 'utf8');
     const stage2a3Sql = fs.readFileSync(STAGE2A3_MIGRATION_PATH, 'utf8');
-    const grants = [...parseExecutableGrants(migrationSql), ...parseExecutableGrants(stage2a3Sql)];
+    const stage2a4Sql = fs.readFileSync(STAGE2A4_MIGRATION_PATH, 'utf8');
+    const grants = [
+      ...parseExecutableGrants(migrationSql),
+      ...parseExecutableGrants(stage2a3Sql),
+      ...parseExecutableGrants(stage2a4Sql),
+    ];
     const grantedMap = new Map<string, Set<string>>();
     for (const g of grants) {
       expect(g.grantee).toBe('service_role');
@@ -230,6 +240,42 @@ describe('Stage 2A.2 least-privilege service_role table grants migration', () =>
     ]) {
       expect(sec).toMatch(new RegExp(`revoke\\s+execute\\s+on\\s+function\\s+public\\.${rpc}\\([^)]*\\)\\s+from\\s+public,\\s*anon,\\s*authenticated`, 'i'));
       expect(sec).toMatch(new RegExp(`grant\\s+execute\\s+on\\s+function\\s+public\\.${rpc}\\([^)]*\\)\\s+to\\s+service_role`, 'i'));
+    }
+  });
+});
+
+describe('Stage 2A.4 story upsert SELECT grants migration', () => {
+  it('grants SELECT only to service_role on story_episodes and story_characters', () => {
+    const sql = fs.readFileSync(STAGE2A4_MIGRATION_PATH, 'utf8');
+    const grants = parseExecutableGrants(sql);
+
+    expect(grants).toEqual([
+      { privileges: ['SELECT'], table: 'story_episodes', grantee: 'service_role' },
+      { privileges: ['SELECT'], table: 'story_characters', grantee: 'service_role' },
+    ]);
+  });
+
+  it('is strictly additive and omits broad grants, other roles, and story_reviews', () => {
+    const sql = fs.readFileSync(STAGE2A4_MIGRATION_PATH, 'utf8');
+    const cleaned = stripSqlComments(sql);
+
+    expect(cleaned).not.toMatch(/grant\s+all\b/i);
+    expect(cleaned).not.toMatch(/on\s+all\s+tables\b/i);
+    expect(cleaned).not.toMatch(/\bto\s+(?:anon|authenticated|public)\b/i);
+    expect(cleaned).not.toMatch(/\bstory_reviews\b/i);
+    expect(cleaned).not.toMatch(
+      /\b(drop|truncate|delete\s+from|create\s+table|alter\s+table|create\s+or\s+replace\s+function|disable\s+row\s+level\s+security)\b/i,
+    );
+
+    const statements = cleaned
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    expect(statements).toHaveLength(2);
+    for (const stmt of statements) {
+      expect(stmt.toLowerCase()).toMatch(
+        /^grant\s+select\s+on\s+table\s+public\.story_(?:episodes|characters)\s+to\s+service_role$/,
+      );
     }
   });
 });

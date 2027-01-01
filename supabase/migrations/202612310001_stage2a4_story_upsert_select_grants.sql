@@ -1,0 +1,59 @@
+-- Behind Our Behaviour — Stage 2A.4 Story Upsert SELECT Grants (STAGING ONLY)
+-- Migration: 202612310001_stage2a4_story_upsert_select_grants
+--
+-- IMPORTANT:
+--   * Apply ONLY to an isolated staging Supabase/Postgres project after 202612280002.
+--   * NEVER apply automatically from app startup or CI, and NEVER touch production.
+--   * Strictly additive and idempotent:
+--       - Grants SELECT on public.story_episodes and public.story_characters to
+--         service_role only.
+--       - Both tables are written via PostgREST upsert (resolution=merge-duplicates,
+--         on_conflict=id) in src/server/repository.ts saveStory(), which executes
+--         PostgreSQL INSERT ... ON CONFLICT (id) DO UPDATE and requires SELECT
+--         privilege on the target table in addition to INSERT and UPDATE.
+--       - Migration 202612280001 granted only INSERT and UPDATE on these two tables,
+--         causing "permission denied for table story_episodes" on staging (and the
+--         identical latent defect on story_characters).
+--       - public.story_projects already holds SELECT, INSERT, UPDATE, DELETE.
+--       - public.story_reviews remains intentionally ungranted (no direct server access).
+--       - Does NOT grant DELETE, GRANT ALL, or ON ALL TABLES.
+--       - Does NOT grant anything to anon, authenticated, or public.
+--       - Does NOT weaken RLS, alter tables/data, or change SECURITY DEFINER RPCs.
+
+grant select on table public.story_episodes to service_role;
+grant select on table public.story_characters to service_role;
+
+-- =============================================================================
+-- Manual Read-Only Verification Queries (run separately in Staging SQL Editor)
+-- =============================================================================
+-- 1. Verify exact service_role privileges on all four story tables:
+--    select
+--      t.table_name,
+--      has_table_privilege('service_role', format('public.%I', t.table_name), 'SELECT') as can_select,
+--      has_table_privilege('service_role', format('public.%I', t.table_name), 'INSERT') as can_insert,
+--      has_table_privilege('service_role', format('public.%I', t.table_name), 'UPDATE') as can_update,
+--      has_table_privilege('service_role', format('public.%I', t.table_name), 'DELETE') as can_delete
+--    from information_schema.tables t
+--    where t.table_schema = 'public'
+--      and t.table_name in ('story_projects', 'story_characters', 'story_episodes', 'story_reviews')
+--    order by t.table_name;
+--    Expected:
+--      story_characters -> SELECT=true,  INSERT=true,  UPDATE=true,  DELETE=false
+--      story_episodes   -> SELECT=true,  INSERT=true,  UPDATE=true,  DELETE=false
+--      story_projects   -> SELECT=true,  INSERT=true,  UPDATE=true,  DELETE=true
+--      story_reviews    -> SELECT=false, INSERT=false, UPDATE=false, DELETE=false
+--
+-- 2. Confirm anon, authenticated, and PUBLIC hold NO privileges on story tables:
+--    select grantee, table_name, privilege_type
+--    from information_schema.role_table_grants
+--    where table_schema = 'public'
+--      and grantee in ('anon', 'authenticated', 'PUBLIC')
+--      and table_name in ('story_projects', 'story_characters', 'story_episodes', 'story_reviews')
+--    order by table_name, grantee, privilege_type;
+--
+-- 3. Confirm RLS remains enabled on all four story tables:
+--    select schemaname, tablename, rowsecurity
+--    from pg_tables
+--    where schemaname = 'public'
+--      and tablename in ('story_projects', 'story_characters', 'story_episodes', 'story_reviews')
+--    order by tablename;

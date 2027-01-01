@@ -26,6 +26,9 @@ These migrations define the durable Supabase/Postgres schema for **staging only*
    - Additive least-privilege `INSERT` grant on `public.research_papers` for `service_role` only
    - Idempotent backfill recovering existing `public.research_sources` rows into `public.research_papers` (normalized DOI primary, normalized title fallback) and pending `public.research_evaluations` rows without modifying or deleting any source records
    - Preserves RLS and grants nothing to `anon`, `authenticated`, or `public`
+6. `202612310001_stage2a4_story_upsert_select_grants.sql`
+   - Additive least-privilege `SELECT` grants on `public.story_episodes` and `public.story_characters` for `service_role` only (required by PostgreSQL for `INSERT ... ON CONFLICT (id) DO UPDATE` via PostgREST `resolution=merge-duplicates` in `saveStory()`)
+   - Preserves RLS, leaves `story_reviews` ungranted, and grants nothing to `anon`, `authenticated`, or `public`
 
 ## Safety rules
 
