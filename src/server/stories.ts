@@ -1981,6 +1981,75 @@ export async function updateStoryFactualClaim(
   };
 }
 
+function assertDocumentedRealWorkflowIntegrity(
+  story: StoryProject,
+  fromStatus: StoryWorkflowStatus,
+  nextStatus: StoryWorkflowStatus,
+): void {
+  const isSubmittingForReview = fromStatus === 'draft' && nextStatus === 'under_review';
+  const isApproving = nextStatus === 'approved';
+  if (!isSubmittingForReview && !isApproving) return;
+  if (story.classification !== 'documented_real') return;
+
+  // Always re-evaluate against current persisted classification, linked dossiers, and claims
+  // so stale/tampered summary fields or verification flags cannot bypass this gate.
+  const evaluatedClaims = story.research_integration.factual_claims.map((claim) =>
+    evaluateStoryClaim(story.classification, story.research_integration.linked_dossiers, claim),
+  );
+  const summary = computeFactualIntegrity(
+    story.classification,
+    story.research_integration.linked_dossiers,
+    evaluatedClaims,
+  );
+
+  const unsupportedDocumentedFacts = evaluatedClaims.filter(
+    (c) =>
+      c.claim_category === 'documented_fact' &&
+      c.verification_status === 'flagged_unsupported',
+  );
+  const prohibitedCreativeAdditions = evaluatedClaims.filter(
+    (c) => c.claim_category === 'creative_addition',
+  );
+  const otherUnsupportedClaims = evaluatedClaims.filter(
+    (c) =>
+      c.claim_category !== 'documented_fact' &&
+      c.claim_category !== 'creative_addition' &&
+      c.verification_status === 'flagged_unsupported',
+  );
+
+  if (
+    unsupportedDocumentedFacts.length === 0 &&
+    prohibitedCreativeAdditions.length === 0 &&
+    otherUnsupportedClaims.length === 0 &&
+    summary.unsupported_factual_claims_count === 0
+  ) {
+    return;
+  }
+
+  const reasons: string[] = [];
+  if (unsupportedDocumentedFacts.length > 0) {
+    reasons.push(
+      `${unsupportedDocumentedFacts.length} documented factual claim${unsupportedDocumentedFacts.length === 1 ? '' : 's'} lack${unsupportedDocumentedFacts.length === 1 ? 's' : ''} a valid linked research dossier or source reference ID`,
+    );
+  }
+  if (prohibitedCreativeAdditions.length > 0) {
+    reasons.push(
+      `${prohibitedCreativeAdditions.length} prohibited creative addition${prohibitedCreativeAdditions.length === 1 ? ' remains' : 's remain'} in a documented_real story`,
+    );
+  }
+  if (otherUnsupportedClaims.length > 0) {
+    reasons.push(
+      `${otherUnsupportedClaims.length} interpretation/hypothesis claim${otherUnsupportedClaims.length === 1 ? '' : 's'} reference${otherUnsupportedClaims.length === 1 ? 's' : ''} an unlinked dossier or missing source reference ID`,
+    );
+  }
+
+  const actionLabel = isApproving ? 'approving' : 'submitting for review';
+  throw new StoryError(
+    `Cannot transition documented_real story (${actionLabel}): ${reasons.join('; ')}. Link valid research dossier/source references (linked references do not prove factual truth — human verification is still required), reclassify or remove prohibited creative additions, or reclassify the story as "inspired_by_real_events".`,
+    400,
+  );
+}
+
 export async function transitionStoryWorkflow(
   storyId: string,
   input: {
@@ -2024,6 +2093,8 @@ export async function transitionStoryWorkflow(
       403,
     );
   }
+
+  assertDocumentedRealWorkflowIntegrity(story, fromStatus, nextStatus);
 
   const now = new Date().toISOString();
   const notes = cleanString(input.notes, 1500) || null;

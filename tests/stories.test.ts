@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../server.js';
 import { MockTestAuthProvider } from '../src/server/auth.js';
 import { loadServerConfig } from '../src/server/config.js';
-import { DEFAULT_CONTENT_ID, resetMockStoreForTests } from '../src/server/store.js';
+import { DEFAULT_CONTENT_ID, resetMockStoreForTests, store } from '../src/server/store.js';
 
 describe('Stage 1H — Story Intelligence Foundation', () => {
   const testConfig = loadServerConfig({ APP_ENV: 'staging', NODE_ENV: 'test' });
@@ -447,18 +447,25 @@ describe('Stage 1H — Story Intelligence Foundation', () => {
       badClaim.body.story.research_integration.factual_integrity_summary.integrity_status,
     ).toBe('has_unsupported_claims');
 
-    // Even if ADMIN approves, script_production_eligible stays false while unsupported factual claims exist
-    await request(app)
+    // Server-side integrity gate rejects submitting and approving documented_real while unsupported factual claims exist
+    const submitRes = await request(app)
       .patch(`/api/stories/${storyId}/review`)
       .set('Authorization', `Bearer ${researcherToken}`)
       .send({ status: 'under_review' });
+    expect(submitRes.status).toBe(400);
+    expect(submitRes.body.error).toMatch(/1 documented factual claim/i);
+
     const approvedRes = await request(app)
       .patch(`/api/stories/${storyId}/review`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ status: 'approved' });
-    expect(approvedRes.status).toBe(200);
-    expect(approvedRes.body.workflow_status).toBe('approved');
-    expect(approvedRes.body.script_production_eligible).toBe(false);
+    expect(approvedRes.status).toBe(400);
+
+    const checkRes = await request(app)
+      .get(`/api/stories/${storyId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(checkRes.body.workflow_status).toBe('draft');
+    expect(checkRes.body.script_production_eligible).toBe(false);
   });
 
   it('enforces workflow transitions and RBAC authorization on the backend', async () => {
@@ -885,5 +892,248 @@ describe('Stage 1H — Story Intelligence Foundation', () => {
     const finalApproved = await approveStory();
     expect(finalApproved.approved_revision).toBe(finalApproved.content_revision);
     expect(finalApproved.script_production_eligible).toBe(true);
+  });
+
+  it('blocks documented_real submission and approval while unsupported claims or prohibited creative additions remain, and allows transitions after resolution', async () => {
+    // Reproduce Apollo 13 scenario: documented_real with unsupported documented_fact + prohibited creative_addition
+    const createRes = await request(app)
+      .post('/api/stories')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        title: 'S2 Test — Apollo 13',
+        classification: 'documented_real',
+        genre: 'documented-real-life',
+      });
+    expect(createRes.status).toBe(201);
+    const storyId = createRes.body.id as string;
+
+    const factRes = await request(app)
+      .post(`/api/stories/${storyId}/claims`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text: 'Apollo 13 launched on 11 April 1970.',
+        claim_category: 'documented_fact',
+      });
+    expect(factRes.status).toBe(201);
+    const factClaimId = factRes.body.claim.id as string;
+    expect(factRes.body.claim.verification_status).toBe('flagged_unsupported');
+
+    const creativeRes = await request(app)
+      .post(`/api/stories/${storyId}/claims`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text:
+          'A fictionalized conversation between two flight controllers dramatizes the tension during the mission.',
+        claim_category: 'creative_addition',
+      });
+    expect(creativeRes.status).toBe(201);
+    const creativeClaimId = creativeRes.body.claim.id as string;
+    expect(creativeRes.body.claim.verification_status).toBe('flagged_unsupported');
+    expect(
+      creativeRes.body.story.research_integration.factual_integrity_summary.integrity_status,
+    ).toBe('has_unsupported_claims');
+    expect(
+      creativeRes.body.story.research_integration.factual_integrity_summary
+        .unsupported_factual_claims_count,
+    ).toBe(2);
+
+    // 1. Direct API draft -> under_review blocked for both RESEARCHER and ADMIN
+    const resSubmit = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review', notes: 'Attempting review with unsupported flags.' });
+    expect(resSubmit.status).toBe(400);
+    expect(resSubmit.body.error).toMatch(/1 documented factual claim/i);
+    expect(resSubmit.body.error).toMatch(/1 prohibited creative addition/i);
+    expect(resSubmit.body.error).toMatch(/human verification is still required/i);
+
+    const adminSubmit = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'under_review' });
+    expect(adminSubmit.status).toBe(400);
+
+    // Persisted story must remain draft with no review history recorded
+    const afterBlockedSubmit = await request(app)
+      .get(`/api/stories/${storyId}`)
+      .set('Authorization', `Bearer ${researcherToken}`);
+    expect(afterBlockedSubmit.body.workflow_status).toBe('draft');
+    expect(afterBlockedSubmit.body.review_history).toHaveLength(0);
+
+    // 2. Simulate pre-existing under_review documented_real story with stale/tampered summary flags
+    const persistedStory = await store.getStory(storyId);
+    expect(persistedStory).not.toBeNull();
+    persistedStory!.workflow_status = 'under_review';
+    persistedStory!.research_integration.factual_integrity_summary.integrity_status =
+      'source_linked_requires_human_review';
+    persistedStory!.research_integration.factual_integrity_summary.unsupported_factual_claims_count = 0;
+    persistedStory!.research_integration.factual_claims =
+      persistedStory!.research_integration.factual_claims.map((c) => ({
+        ...c,
+        verification_status: 'source_linked_requires_human_review',
+      }));
+    await store.saveStory(persistedStory!);
+
+    // Non-ADMIN approval attempt still returns 403 (RBAC precedence preserved)
+    const researcherApprove = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'approved' });
+    expect(researcherApprove.status).toBe(403);
+
+    // Direct API under_review -> approved blocked for ADMIN despite tampered summary/flags
+    const blockedApprove = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved', notes: 'Attempting approval with unsupported flags.' });
+    expect(blockedApprove.status).toBe(400);
+    expect(blockedApprove.body.error).toMatch(/1 documented factual claim/i);
+    expect(blockedApprove.body.error).toMatch(/1 prohibited creative addition/i);
+    expect(blockedApprove.body.error).toMatch(/linked references do not prove factual truth/i);
+
+    const afterBlockedApprove = await request(app)
+      .get(`/api/stories/${storyId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(afterBlockedApprove.body.workflow_status).toBe('under_review');
+    expect(afterBlockedApprove.body.approved_by).toBeNull();
+    expect(afterBlockedApprove.body.approved_at).toBeNull();
+    expect(afterBlockedApprove.body.approved_revision).toBeNull();
+    expect(afterBlockedApprove.body.review_history).toHaveLength(0);
+
+    // Returning under_review -> draft remains allowed so editors can fix claims
+    const backToDraft = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'draft', notes: 'Returning to fix integrity issues.' });
+    expect(backToDraft.status).toBe(200);
+    expect(backToDraft.body.workflow_status).toBe('draft');
+
+    // 3. Fixing only one claim still keeps both transitions blocked
+    const dossierRes = await request(app)
+      .post('/api/dossiers')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ contentId: DEFAULT_CONTENT_ID });
+    expect(dossierRes.status).toBe(201);
+    const dossierId = dossierRes.body.id as string;
+    const validRefId = dossierRes.body.references[0].reference_id as string;
+
+    const linkRes = await request(app)
+      .post(`/api/stories/${storyId}/dossiers`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ dossierId });
+    expect(linkRes.status).toBe(200);
+
+    const fixedFactRes = await request(app)
+      .patch(`/api/stories/${storyId}/claims/${factClaimId}`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        dossier_id: dossierId,
+        reference_ids: [validRefId],
+      });
+    expect(fixedFactRes.status).toBe(200);
+    expect(fixedFactRes.body.claim.verification_status).toBe(
+      'source_linked_requires_human_review',
+    );
+
+    const creativeOnlyBlocked = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review' });
+    expect(creativeOnlyBlocked.status).toBe(400);
+    expect(creativeOnlyBlocked.body.error).toMatch(/1 prohibited creative addition/i);
+    expect(creativeOnlyBlocked.body.error).not.toMatch(/documented factual claim/i);
+
+    // 4. Resolve prohibited creative addition -> human verification still required, transitions succeed
+    const resolvedCreativeRes = await request(app)
+      .patch(`/api/stories/${storyId}/claims/${creativeClaimId}`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text:
+          'Hypothesis: tension among flight controllers may have shaped communication cadence.',
+        claim_category: 'hypothesis',
+        dossier_id: dossierId,
+        reference_ids: [validRefId],
+      });
+    expect(resolvedCreativeRes.status).toBe(200);
+    expect(
+      resolvedCreativeRes.body.story.research_integration.factual_integrity_summary
+        .source_links_prove_truth,
+    ).toBe(false);
+    expect(
+      resolvedCreativeRes.body.story.research_integration.factual_integrity_summary
+        .requires_human_verification,
+    ).toBe(true);
+
+    const submitOk = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review', notes: 'All claims resolved; ready for human verification.' });
+    expect(submitOk.status).toBe(200);
+    expect(submitOk.body.workflow_status).toBe('under_review');
+
+    const approveOk = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved', notes: 'Manually verified linked dossier sources.' });
+    expect(approveOk.status).toBe(200);
+    expect(approveOk.body.workflow_status).toBe('approved');
+    expect(approveOk.body.script_production_eligible).toBe(true);
+    expect(
+      approveOk.body.research_integration.factual_integrity_summary.source_links_prove_truth,
+    ).toBe(false);
+    expect(
+      approveOk.body.research_integration.factual_integrity_summary.requires_human_verification,
+    ).toBe(true);
+  });
+
+  it('blocks documented_real submission when only an unsupported documented_fact exists and allows inspired_by_real_events workflow', async () => {
+    const createRes = await request(app)
+      .post('/api/stories')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        title: 'Documented Fact Only Check',
+        classification: 'documented_real',
+        genre: 'documented-real-life',
+      });
+    expect(createRes.status).toBe(201);
+    const storyId = createRes.body.id as string;
+
+    await request(app)
+      .post(`/api/stories/${storyId}/claims`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text: 'A factual claim referencing a missing dossier.',
+        claim_category: 'documented_fact',
+        dossier_id: 'dossier-missing',
+        reference_ids: ['REF-999'],
+      });
+
+    const blockedSubmit = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review' });
+    expect(blockedSubmit.status).toBe(400);
+    expect(blockedSubmit.body.error).toMatch(/1 documented factual claim/i);
+
+    // Reclassifying to inspired_by_real_events keeps existing review workflow intact
+    const reclassRes = await request(app)
+      .patch(`/api/stories/${storyId}`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ classification: 'inspired_by_real_events' });
+    expect(reclassRes.status).toBe(200);
+
+    const inspSubmit = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review' });
+    expect(inspSubmit.status).toBe(200);
+
+    const inspApprove = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved' });
+    expect(inspApprove.status).toBe(200);
+    // Eligibility remains blocked while the unsupported documented_fact claim is unresolved
+    expect(inspApprove.body.script_production_eligible).toBe(false);
   });
 });
