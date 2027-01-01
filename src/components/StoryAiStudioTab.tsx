@@ -58,7 +58,12 @@ interface StoryDevDraftView {
     name: string;
     description: string;
     visual_appearance?: string;
+    personality_traits?: string[];
     motivations?: string[];
+    goals?: string[];
+    history?: string;
+    relationship_notes?: string[];
+    continuity_constraints?: string[];
     is_fictionalized: boolean;
   }>;
   episodes: Array<{
@@ -762,14 +767,131 @@ export function StoryAiStudioTab({
                       : '—'}
                   </span>
                 </div>
-                <div className="pt-1 font-medium">
+                <div className="pt-1 font-medium text-stone-800">
                   Characters ({aiDevelopmentDraft.characters.length}):
                 </div>
-                {aiDevelopmentDraft.characters.map((ch, idx) => (
-                  <div key={idx} className="text-[11px] text-stone-700">
-                    • <span className="font-semibold">{ch.name}</span> — {ch.description}
+                {aiDevelopmentDraft.characters.length === 0 ? (
+                  <div className="text-[11px] text-stone-500">—</div>
+                ) : (
+                  <div className="space-y-2">
+                    {aiDevelopmentDraft.characters.map((ch, idx) => {
+                      const traits = Array.isArray(ch.personality_traits)
+                        ? ch.personality_traits.map((t) => t.trim()).filter(Boolean)
+                        : [];
+                      const motivations = Array.isArray(ch.motivations)
+                        ? ch.motivations.map((m) => m.trim()).filter(Boolean)
+                        : [];
+                      const goals = Array.isArray(ch.goals)
+                        ? ch.goals.map((g) => g.trim()).filter(Boolean)
+                        : [];
+                      const relationships = Array.isArray(ch.relationship_notes)
+                        ? ch.relationship_notes.map((r) => r.trim()).filter(Boolean)
+                        : [];
+                      const constraints = Array.isArray(ch.continuity_constraints)
+                        ? ch.continuity_constraints.map((c) => c.trim()).filter(Boolean)
+                        : [];
+                      const description = ch.description?.trim() || '—';
+                      const visualAppearance = ch.visual_appearance?.trim() || '—';
+                      const history = ch.history?.trim() || '—';
+
+                      return (
+                        <div
+                          key={ch.temp_key || `${ch.name}-${idx}`}
+                          className="rounded border border-stone-200 bg-white p-2.5 space-y-1.5 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-baseline justify-between gap-1.5">
+                            <span className="font-semibold text-stone-900">{ch.name}</span>
+                            {ch.is_fictionalized && (
+                              <span className="rounded border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[10px] font-medium text-stone-600">
+                                Fictionalized
+                              </span>
+                            )}
+                          </div>
+                          <p className="leading-relaxed text-stone-700">{description}</p>
+
+                          <div>
+                            <div className="font-medium text-stone-800">Visual Appearance</div>
+                            <p className="leading-relaxed text-stone-700">{visualAppearance}</p>
+                          </div>
+
+                          <div>
+                            <span className="font-medium text-stone-800">Personality Traits:</span>{' '}
+                            <span className="text-stone-700">
+                              {traits.length > 0 ? traits.join(', ') : '—'}
+                            </span>
+                          </div>
+
+                          <div>
+                            <div className="font-medium text-stone-800">History</div>
+                            <p className="leading-relaxed text-stone-700">{history}</p>
+                          </div>
+
+                          <div>
+                            <div className="font-medium text-stone-800">
+                              Motivations{motivations.length > 0 ? ` (${motivations.length})` : ''}
+                            </div>
+                            {motivations.length > 0 ? (
+                              <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-stone-700">
+                                {motivations.map((item, i) => (
+                                  <li key={i}>{item}</li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <div className="text-stone-500">—</div>
+                            )}
+                          </div>
+
+                          <div>
+                            <div className="font-medium text-stone-800">
+                              Goals{goals.length > 0 ? ` (${goals.length})` : ''}
+                            </div>
+                            {goals.length > 0 ? (
+                              <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-stone-700">
+                                {goals.map((item, i) => (
+                                  <li key={i}>{item}</li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <div className="text-stone-500">—</div>
+                            )}
+                          </div>
+
+                          <div>
+                            <div className="font-medium text-stone-800">
+                              Relationship Notes
+                              {relationships.length > 0 ? ` (${relationships.length})` : ''}
+                            </div>
+                            {relationships.length > 0 ? (
+                              <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-stone-700">
+                                {relationships.map((item, i) => (
+                                  <li key={i}>{item}</li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <div className="text-stone-500">—</div>
+                            )}
+                          </div>
+
+                          <div>
+                            <div className="font-medium text-stone-800">
+                              Continuity Constraints
+                              {constraints.length > 0 ? ` (${constraints.length})` : ''}
+                            </div>
+                            {constraints.length > 0 ? (
+                              <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-stone-700">
+                                {constraints.map((item, i) => (
+                                  <li key={i}>{item}</li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <div className="text-stone-500">—</div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ))}
+                )}
                 <div className="pt-1 font-medium">
                   Episodes ({aiDevelopmentDraft.episodes.length}):
                 </div>
