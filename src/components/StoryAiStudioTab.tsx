@@ -47,10 +47,11 @@ interface StoryDevDraftView {
     unresolved_questions_or_cliffhangers: string;
   };
   story_bible: {
-    world_description: string;
-    setting: string;
-    themes: string[];
-    continuity_notes: string[];
+    world_description?: string;
+    setting?: string;
+    rules_and_constraints?: string[];
+    themes?: string[];
+    continuity_notes?: string[];
   };
   characters: Array<{
     temp_key: string;
@@ -691,15 +692,66 @@ export function StoryAiStudioTab({
                   {aiDevelopmentDraft.brief.ending_and_payoff}
                 </div>
               </div>
-              <div className="rounded border border-stone-200 bg-stone-50 p-2.5 space-y-1">
+              <div className="rounded border border-stone-200 bg-stone-50 p-2.5 space-y-1.5">
                 <div className="font-semibold text-stone-800">Proposed World & Characters</div>
                 <div>
-                  <span className="font-medium">Setting:</span>{' '}
-                  {aiDevelopmentDraft.story_bible.setting}
+                  <div className="font-medium text-stone-800">World Description</div>
+                  <p className="text-[11px] leading-relaxed text-stone-700">
+                    {aiDevelopmentDraft.story_bible?.world_description?.trim() || '—'}
+                  </p>
                 </div>
                 <div>
-                  <span className="font-medium">Themes:</span>{' '}
-                  {aiDevelopmentDraft.story_bible.themes.join(', ') || '—'}
+                  <span className="font-medium text-stone-800">Setting:</span>{' '}
+                  <span className="text-stone-700">
+                    {aiDevelopmentDraft.story_bible?.setting?.trim() || '—'}
+                  </span>
+                </div>
+                <div>
+                  <div className="font-medium text-stone-800">
+                    World Rules &amp; Constraints
+                    {Array.isArray(aiDevelopmentDraft.story_bible?.rules_and_constraints) &&
+                    aiDevelopmentDraft.story_bible.rules_and_constraints.length > 0
+                      ? ` (${aiDevelopmentDraft.story_bible.rules_and_constraints.length})`
+                      : ''}
+                  </div>
+                  {Array.isArray(aiDevelopmentDraft.story_bible?.rules_and_constraints) &&
+                  aiDevelopmentDraft.story_bible.rules_and_constraints.length > 0 ? (
+                    <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-[11px] text-stone-700">
+                      {aiDevelopmentDraft.story_bible.rules_and_constraints.map((rule, idx) => (
+                        <li key={idx}>{rule}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="text-[11px] text-stone-500">—</div>
+                  )}
+                </div>
+                <div>
+                  <div className="font-medium text-stone-800">
+                    Continuity Notes
+                    {Array.isArray(aiDevelopmentDraft.story_bible?.continuity_notes) &&
+                    aiDevelopmentDraft.story_bible.continuity_notes.length > 0
+                      ? ` (${aiDevelopmentDraft.story_bible.continuity_notes.length})`
+                      : ''}
+                  </div>
+                  {Array.isArray(aiDevelopmentDraft.story_bible?.continuity_notes) &&
+                  aiDevelopmentDraft.story_bible.continuity_notes.length > 0 ? (
+                    <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-[11px] text-stone-700">
+                      {aiDevelopmentDraft.story_bible.continuity_notes.map((note, idx) => (
+                        <li key={idx}>{note}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="text-[11px] text-stone-500">—</div>
+                  )}
+                </div>
+                <div>
+                  <span className="font-medium text-stone-800">Themes:</span>{' '}
+                  <span className="text-stone-700">
+                    {Array.isArray(aiDevelopmentDraft.story_bible?.themes) &&
+                    aiDevelopmentDraft.story_bible.themes.length > 0
+                      ? aiDevelopmentDraft.story_bible.themes.join(', ')
+                      : '—'}
+                  </span>
                 </div>
                 <div className="pt-1 font-medium">
                   Characters ({aiDevelopmentDraft.characters.length}):
