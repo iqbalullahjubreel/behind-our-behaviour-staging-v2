@@ -713,7 +713,28 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
   }
 
   if (!claimed) {
-    // Another live worker already claimed this job, holds a conflicting lock, or recovered it.
+    // Node.js setTimeout uses a monotonic clock and can fire ~1ms early relative to wall-clock
+    // Date.now() used by claimJobForExecution / claim_and_lock_background_job. When that happens,
+    // reschedule for the remaining delay instead of silently stranding the queued job and its locks.
+    if (
+      jobsById.get(job.id) === job &&
+      job.status === 'queued' &&
+      job.recoveredAt === null &&
+      job.nextRetryAt &&
+      !retryTimers.has(job.id) &&
+      !executionTimers.has(job.id)
+    ) {
+      const retryMs = Date.parse(job.nextRetryAt);
+      if (Number.isFinite(retryMs) && retryMs > nowMs) {
+        const remainingMs = Math.max(1, retryMs - Date.now());
+        const timer = setTimeout(() => {
+          retryTimers.delete(job.id);
+          void executeJob(job, params);
+        }, remainingMs);
+        retryTimers.set(job.id, timer);
+      }
+    }
+    // Otherwise, another live worker already claimed this job, holds a conflicting lock, or recovered it.
     return;
   }
 

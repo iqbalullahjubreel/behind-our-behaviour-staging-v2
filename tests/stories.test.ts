@@ -1136,4 +1136,95 @@ describe('Stage 1H — Story Intelligence Foundation', () => {
     // Eligibility remains blocked while the unsupported documented_fact claim is unresolved
     expect(inspApprove.body.script_production_eligible).toBe(false);
   });
+
+  it('S2-08: blocks direct API story approval by non-ADMIN callers without mutating status, approval metadata, or review history', async () => {
+    const createRes = await request(app)
+      .post('/api/stories')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        title: 'S2-08 Direct API Auth Check',
+        classification: 'fictional',
+        genre: 'mystery',
+      });
+    expect(createRes.status).toBe(201);
+    const storyId = createRes.body.id as string;
+
+    const submitRes = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review', notes: 'Submitted by researcher.' });
+    expect(submitRes.status).toBe(200);
+    expect(submitRes.body.workflow_status).toBe('under_review');
+    expect(submitRes.body.review_history).toHaveLength(1);
+
+    // 1. Unauthenticated direct API approval attempt -> 401
+    const unauthRes = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .send({ status: 'approved' });
+    expect(unauthRes.status).toBe(401);
+
+    // 2. VIEWER direct API approval attempt -> 403
+    const viewerRes = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${viewerToken}`)
+      .send({ status: 'approved' });
+    expect(viewerRes.status).toBe(403);
+
+    // 3. RESEARCHER direct API approval attempt (even with spoofed privilege fields) -> 403
+    const researcherBypassRes = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        status: 'approved',
+        notes: 'Direct API bypass attempt.',
+        canApprove: true,
+        role: 'ADMIN',
+        actor: { userId: 'test-admin', role: 'ADMIN' },
+      });
+    expect(researcherBypassRes.status).toBe(403);
+    expect(researcherBypassRes.body.error).toMatch(/approval permission \(ADMIN\)/i);
+
+    // Verify zero mutation to status, approval metadata, eligibility, or review history
+    const afterDenied = await request(app)
+      .get(`/api/stories/${storyId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(afterDenied.status).toBe(200);
+    expect(afterDenied.body.workflow_status).toBe('under_review');
+    expect(afterDenied.body.approved_by).toBeNull();
+    expect(afterDenied.body.approved_at).toBeNull();
+    expect(afterDenied.body.approved_revision).toBeNull();
+    expect(afterDenied.body.script_production_eligible).toBe(false);
+    expect(afterDenied.body.review_history).toHaveLength(1);
+
+    // 4. ADMIN approves the eligible story -> 200
+    const adminApproveRes = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved', notes: 'Approved by admin.' });
+    expect(adminApproveRes.status).toBe(200);
+    expect(adminApproveRes.body.workflow_status).toBe('approved');
+    expect(adminApproveRes.body.approved_by).toEqual({ userId: 'test-admin', role: 'ADMIN' });
+    expect(adminApproveRes.body.approved_at).toBeTruthy();
+    expect(adminApproveRes.body.approved_revision).toBe(adminApproveRes.body.content_revision);
+    expect(adminApproveRes.body.script_production_eligible).toBe(true);
+    expect(adminApproveRes.body.review_history).toHaveLength(2);
+
+    // 5. RESEARCHER cannot leave approved status directly via API -> 403, state unchanged
+    const researcherReturnRes = await request(app)
+      .patch(`/api/stories/${storyId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review', notes: 'Unauthorized return attempt.' });
+    expect(researcherReturnRes.status).toBe(403);
+
+    const afterReturnDenied = await request(app)
+      .get(`/api/stories/${storyId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(afterReturnDenied.status).toBe(200);
+    expect(afterReturnDenied.body.workflow_status).toBe('approved');
+    expect(afterReturnDenied.body.approved_by).toEqual({ userId: 'test-admin', role: 'ADMIN' });
+    expect(afterReturnDenied.body.approved_at).toBe(adminApproveRes.body.approved_at);
+    expect(afterReturnDenied.body.approved_revision).toBe(adminApproveRes.body.approved_revision);
+    expect(afterReturnDenied.body.script_production_eligible).toBe(true);
+    expect(afterReturnDenied.body.review_history).toHaveLength(2);
+  });
 });

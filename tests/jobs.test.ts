@@ -482,6 +482,110 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     expect(matching).toHaveLength(1);
   });
 
+  it('reschedules cleanly without stranding or duplicating work when a retry timer fires early', async () => {
+    configureJobSystem({
+      baseRetryDelayMs: 120,
+      maxRetryDelayMs: 240,
+      defaultMaxRetries: 2,
+      leaseTimeoutMs: 5000,
+    });
+
+    const realSetTimeout = globalThis.setTimeout;
+    let forcedEarlyWakeup = false;
+    let earlyWakeupScheduled = false;
+    const setTimeoutSpy = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation(((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+        if (!forcedEarlyWakeup && delay === 120) {
+          forcedEarlyWakeup = true;
+          earlyWakeupScheduled = true;
+          // Fire strictly before nextRetryAt (simulates monotonic timer firing early vs Date.now())
+          return realSetTimeout(fn, 10, ...args);
+        }
+        return realSetTimeout(fn, delay, ...args);
+      }) as typeof setTimeout);
+
+    try {
+      let attempt = 0;
+      let secondAttemptAtMs = 0;
+      let firstRetryTargetMs = 0;
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('https://api.openalex.org/works?')) {
+          attempt += 1;
+          if (attempt === 1) {
+            return new Response('Service Unavailable', { status: 503 });
+          }
+          secondAttemptAtMs = Date.now();
+          return jsonResponse({
+            results: [
+              {
+                id: 'https://openalex.org/W-early-retry-1',
+                doi: 'https://doi.org/10.1000/early-retry-ok',
+                title: 'Procrastination and Early Timer Recovery',
+                publication_year: 2024,
+                abstract_inverted_index: {
+                  Procrastination: [0],
+                  emotion: [1],
+                  regulation: [2],
+                },
+              },
+            ],
+          });
+        }
+        if (url.startsWith('https://api.crossref.org/works?')) {
+          if (attempt === 1) {
+            return new Response('Gateway Timeout', { status: 504 });
+          }
+          return jsonResponse({ message: { items: [] } });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const startRes = await request(app)
+        .post('/api/jobs')
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({
+          operation: 'collect',
+          contentId: DEFAULT_CONTENT_ID,
+          searchPhrases: ['procrastination and emotion regulation'],
+          resultsPerSearch: 2,
+          maxRetries: 2,
+        });
+      expect(startRes.status).toBe(202);
+
+      // Capture the scheduled nextRetryAt timestamp before completion
+      for (let i = 0; i < 40; i++) {
+        const current = getBackgroundJob(startRes.body.id);
+        if (current && current.retryCount === 1 && current.nextRetryAt) {
+          firstRetryTargetMs = Date.parse(current.nextRetryAt);
+          break;
+        }
+        await new Promise((r) => realSetTimeout(r, 5));
+      }
+      expect(earlyWakeupScheduled).toBe(true);
+      expect(firstRetryTargetMs).toBeGreaterThan(0);
+
+      const done = await waitForJobTerminalState(app, authToken, startRes.body.id);
+      expect(done.status).toBe('completed');
+      expect(done.retryCount).toBe(1);
+      expect(done.nextRetryAt).toBeNull();
+      expect(done.lockStatus).toBe('released');
+      expect(done.resultSummary?.totalSaved).toBe(1);
+      expect(attempt).toBe(2);
+      // Backoff must still be honored even after early wakeup
+      expect(secondAttemptAtMs).toBeGreaterThanOrEqual(firstRetryTargetMs);
+      expect(getActiveLockSnapshot()).toHaveLength(0);
+
+      const papers = await store.listPapers(DEFAULT_CONTENT_ID);
+      expect(papers.filter((p) => p.doi === '10.1000/early-retry-ok')).toHaveLength(1);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
   it('exhausts maxRetries on persistent transient failures and releases locks', async () => {
     vi.stubGlobal(
       'fetch',
